@@ -461,6 +461,19 @@ static void imx_gpt_write(void *opaque, hwaddr offset, uint64_t value,
             ptimer_set_limit(s->timer, GPT_TIMER_MAX, 1);
         }
 
+        /*
+         * If the guest programmed OCR1 slightly in the past (e.g. due to TCG
+         * latency between reading CNT and writing OCR1), deliver OF1 now
+         * instead of waiting ~23 minutes for a 32-bit wraparound.
+         */
+        if ((s->cr & GPT_CR_EN) && (s->ir & GPT_IR_OF1IE)) {
+            uint32_t cur = imx_gpt_update_count(s);
+            if ((int32_t)(s->ocr1 - cur) <= 0) {
+                s->sr |= GPT_SR_OF1;
+                imx_gpt_update_int(s);
+            }
+        }
+
         /* compute the new timeout */
         imx_gpt_compute_next_timeout(s, false);
         ptimer_transaction_commit(s->timer);

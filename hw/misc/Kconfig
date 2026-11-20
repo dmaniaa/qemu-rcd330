@@ -303,3 +303,7 @@ source macio/Kconfig
 
 config QCOM_QDSP6SS_CLK
     bool
+
+config RCD330_VIP
+    bool
+    depends on SSI

@@ -11,6 +11,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/misc/imx6_ccm.h"
 #include "migration/vmstate.h"
 #include "qemu/log.h"
@@ -474,7 +475,7 @@ static void imx6_ccm_reset(DeviceState *dev)
     s->analog[USB_ANALOG_USB2_VBUS_DETECT] = 0x00000004;
     s->analog[USB_ANALOG_USB2_CHRG_DETECT] = 0x00000000;
     s->analog[USB_ANALOG_USB2_MISC] = 0x00000002;
-    s->analog[USB_ANALOG_DIGPROG] = 0x00630000;
+    s->analog[USB_ANALOG_DIGPROG] = s->digprog;
 
     /* all PLLs need to be locked */
     s->analog[CCM_ANALOG_PLL_ARM]   |= CCM_ANALOG_PLL_LOCK;
@@ -535,6 +536,8 @@ static uint64_t imx6_analog_read(void *opaque, hwaddr offset, unsigned size)
     case CCM_ANALOG_MISC0_SET:
     case PMU_MISC1_SET:
     case CCM_ANALOG_MISC2_SET:
+    case TEMPMON_TEMPSENSE0_SET:
+    case TEMPMON_TEMPSENSE1_SET:
     case USB_ANALOG_USB1_VBUS_DETECT_SET:
     case USB_ANALOG_USB1_CHRG_DETECT_SET:
     case USB_ANALOG_USB1_MISC_SET:
@@ -560,6 +563,8 @@ static uint64_t imx6_analog_read(void *opaque, hwaddr offset, unsigned size)
     case CCM_ANALOG_MISC0_CLR:
     case PMU_MISC1_CLR:
     case CCM_ANALOG_MISC2_CLR:
+    case TEMPMON_TEMPSENSE0_CLR:
+    case TEMPMON_TEMPSENSE1_CLR:
     case USB_ANALOG_USB1_VBUS_DETECT_CLR:
     case USB_ANALOG_USB1_CHRG_DETECT_CLR:
     case USB_ANALOG_USB1_MISC_CLR:
@@ -585,6 +590,8 @@ static uint64_t imx6_analog_read(void *opaque, hwaddr offset, unsigned size)
     case CCM_ANALOG_MISC0_TOG:
     case PMU_MISC1_TOG:
     case CCM_ANALOG_MISC2_TOG:
+    case TEMPMON_TEMPSENSE0_TOG:
+    case TEMPMON_TEMPSENSE1_TOG:
     case USB_ANALOG_USB1_VBUS_DETECT_TOG:
     case USB_ANALOG_USB1_CHRG_DETECT_TOG:
     case USB_ANALOG_USB1_MISC_TOG:
@@ -629,6 +636,8 @@ static void imx6_analog_write(void *opaque, hwaddr offset, uint64_t value,
     case CCM_ANALOG_MISC0_SET:
     case PMU_MISC1_SET:
     case CCM_ANALOG_MISC2_SET:
+    case TEMPMON_TEMPSENSE0_SET:
+    case TEMPMON_TEMPSENSE1_SET:
     case USB_ANALOG_USB1_VBUS_DETECT_SET:
     case USB_ANALOG_USB1_CHRG_DETECT_SET:
     case USB_ANALOG_USB1_MISC_SET:
@@ -655,6 +664,8 @@ static void imx6_analog_write(void *opaque, hwaddr offset, uint64_t value,
     case CCM_ANALOG_MISC0_CLR:
     case PMU_MISC1_CLR:
     case CCM_ANALOG_MISC2_CLR:
+    case TEMPMON_TEMPSENSE0_CLR:
+    case TEMPMON_TEMPSENSE1_CLR:
     case USB_ANALOG_USB1_VBUS_DETECT_CLR:
     case USB_ANALOG_USB1_CHRG_DETECT_CLR:
     case USB_ANALOG_USB1_MISC_CLR:
@@ -681,6 +692,8 @@ static void imx6_analog_write(void *opaque, hwaddr offset, uint64_t value,
     case CCM_ANALOG_MISC0_TOG:
     case PMU_MISC1_TOG:
     case CCM_ANALOG_MISC2_TOG:
+    case TEMPMON_TEMPSENSE0_TOG:
+    case TEMPMON_TEMPSENSE1_TOG:
     case USB_ANALOG_USB1_VBUS_DETECT_TOG:
     case USB_ANALOG_USB1_CHRG_DETECT_TOG:
     case USB_ANALOG_USB1_MISC_TOG:
@@ -701,6 +714,12 @@ static void imx6_analog_write(void *opaque, hwaddr offset, uint64_t value,
          */
         s->analog[index] = value;
         break;
+    }
+
+    if ((s->analog[TEMPMON_TEMPSENSE0] & 0x3) == 0x2) {
+        /* Powered on (bit 0 == 0) & MEASURE_TEMP (bit 1 == 1): mark FINISHED */
+        s->analog[TEMPMON_TEMPSENSE0] =
+            (s->analog[TEMPMON_TEMPSENSE0] & ~0xfff00u) | (0x400u << 8) | 0x4u;
     }
 }
 
@@ -765,6 +784,10 @@ static void imx6_ccm_init(Object *obj)
     sysbus_init_mmio(sd, &s->container);
 }
 
+static const Property imx6_ccm_properties[] = {
+    DEFINE_PROP_UINT32("digprog", IMX6CCMState, digprog, 0x00630000),
+};
+
 static void imx6_ccm_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -773,6 +796,7 @@ static void imx6_ccm_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, imx6_ccm_reset);
     dc->vmsd = &vmstate_imx6_ccm;
     dc->desc = "i.MX6 Clock Control Module";
+    device_class_set_props(dc, imx6_ccm_properties);
 
     ccm->get_clock_frequency = imx6_ccm_get_clock_frequency;
 }

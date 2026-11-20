@@ -233,6 +233,7 @@ static void imx_i2c_write(void *opaque, hwaddr offset,
                                        extract32(s->i2dr_write, 0, 1))) {
                     /* if non zero is returned, the address is not valid */
                     s->i2sr |= I2SR_RXAK;
+                    imx_i2c_raise_interrupt(s);
                 } else {
                     s->address = s->i2dr_write;
                     s->i2sr &= ~I2SR_RXAK;
@@ -244,6 +245,7 @@ static void imx_i2c_write(void *opaque, hwaddr offset,
                     s->i2sr |= I2SR_RXAK;
                     s->address = ADDR_RESET;
                     i2c_end_transfer(s->bus);
+                    imx_i2c_raise_interrupt(s);
                 } else {
                     s->i2sr &= ~I2SR_RXAK;
                     imx_i2c_raise_interrupt(s);
