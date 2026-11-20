@@ -77,6 +77,8 @@ struct Rcd330VipState {
     int8_t ext_temp_c;
     uint8_t doors_mask;
     uint8_t lights_mask;
+    uint8_t vol_level;   /* 0..30 */
+    uint8_t muted;       /* 0/1 */
 
     /* Fast MMIO IPCL bridge (0x021fc000) bypassing imx-sdma */
     MemoryRegion mmio;
@@ -91,6 +93,12 @@ struct Rcd330VipState {
     int key_head;
     int key_tail;
     int key_count;
+
+    /* Direct VMF Audio/Volume event FIFO (MMIO offset 0x24) */
+    uint32_t vol_q[32];
+    int vol_head;
+    int vol_tail;
+    int vol_count;
 };
 
 MemoryRegion *rcd330_vip_mmio(DeviceState *dev);
@@ -170,8 +178,19 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
         }
         uint8_t grp = buf[off + 2];
         uint8_t sub = buf[off + 3];
-        /* Auto-reply to VAudioProxy::OnGetAudioModeFromVIP (0x8f:0x27 -> IPCL 0x02:0x08) */
-        if (grp == 0x02 && sub == 0x08) {
+        /* Auto-reply to pwr_agent startup handshake (VMF 0x8f:0x01 -> IPCL 0x01:0x01) */
+        if (grp == 0x01 && sub == 0x01) {
+            static const uint8_t ready_reply[] = { 0x01 };
+            uint8_t run_mode[] = { 0x03, 0x03, 0x00, (uint8_t)(s->ign_state ? 1 : 0) };
+            uint8_t dev_sts[]  = { 0x05, (uint8_t)((s->ign_state >= 2 ? 0x04 : 0) |
+                                                   (s->ign_state >= 1 ? 0x01 : 0)),
+                                   0x00, 0x00, 0x00 };
+            vip_enqueue_ipcl(s, 0x01, 0x01, ready_reply, sizeof(ready_reply));
+            vip_enqueue_ipcl(s, 0x01, 0x01, run_mode, sizeof(run_mode));
+            vip_enqueue_ipcl(s, 0x01, 0x03, dev_sts, sizeof(dev_sts));
+        }
+        /* Auto-reply to VAudioProxy::OnGetAudioModeFromVIP (0x8f:0x27 -> IPCL 0x08:0x03) */
+        if ((grp == 0x02 && sub == 0x08) || (grp == 0x08 && sub == 0x03)) {
             static const uint8_t audio_mode_reply[] = { 0x81, 0x03, 0x03, 0x01 };
             vip_enqueue_ipcl(s, 0x08, 0x02, audio_mode_reply, sizeof(audio_mode_reply));
         }
@@ -296,6 +315,47 @@ static uint8_t vip_button_code(const char *name)
     return 0;
 }
 
+static void vip_enqueue_vol(Rcd330VipState *s, uint8_t kind, uint8_t v1, uint8_t v2)
+{
+    if (s->vol_count >= 32) {
+        return;
+    }
+    s->vol_q[s->vol_tail] = 0x80000000u | ((uint32_t)kind << 16) |
+                            ((uint32_t)v1 << 8) | v2;
+    s->vol_tail = (s->vol_tail + 1) % 32;
+    s->vol_count++;
+}
+
+static void vip_send_car_status(Rcd330VipState *s)
+{
+    /* IPCL(0x06, 0x06) -> VMF(0xa2, 0x05): [ext_temp_raw, 0, 0, 0, 0, rev_gear, 0] */
+    uint8_t temp_raw = (uint8_t)((s->ext_temp_c + 50) * 2);
+    uint8_t pl[7] = { temp_raw, 0, 0, 0, 0, s->rev_gear, 0 };
+    vip_enqueue_ipcl(s, 0x06, 0x06, pl, sizeof(pl));
+}
+
+static void vip_send_speed_rpm(Rcd330VipState *s)
+{
+    /* IPCL(0x06, 0x00) -> VMF(0xa2, 0x00): BE uint16 speed (0.01 km/h), BE uint16 rpm */
+    uint16_t spd100 = (uint16_t)(s->speed_kmh * 100u);
+    uint8_t pl[4] = {
+        (uint8_t)(spd100 >> 8), (uint8_t)(spd100 & 0xff),
+        (uint8_t)(s->rpm >> 8), (uint8_t)(s->rpm & 0xff),
+    };
+    vip_enqueue_ipcl(s, 0x06, 0x00, pl, sizeof(pl));
+}
+
+static void vip_step_volume(Rcd330VipState *s, int delta)
+{
+    uint8_t old_v = s->vol_level;
+    int nv = (int)old_v + delta;
+    if (nv < 0) nv = 0;
+    if (nv > 30) nv = 30;
+    s->vol_level = (uint8_t)nv;
+    s->muted = 0;
+    vip_enqueue_vol(s, 1, s->vol_level, old_v);
+}
+
 static void vip_process_cmd(Rcd330VipState *s, const char *line)
 {
     char cmd[32] = {0};
@@ -305,9 +365,19 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     if (sscanf(line, "BTN %31s %d", arg1, &a) == 2) {
         if (!strcmp(arg1, "POWER")) {
             if (a) {
-                uint8_t pl[1] = { 1 };
+                /* Toggle between PWR_STATE_RUN (3) and PWR_STATE_OFF_USER (7) */
+                static uint8_t pwr_off = 0;
+                pwr_off = !pwr_off;
+                uint8_t pl[4] = { 0x03, (uint8_t)(pwr_off ? 7 : 3), 0x00,
+                                  (uint8_t)(s->ign_state ? 1 : 0) };
                 vip_enqueue_ipcl(s, 0x01, 0x01, pl, sizeof(pl));
             }
+        } else if (!strcmp(arg1, "MUTE")) {
+            if (a) {
+                s->muted = !s->muted;
+                vip_enqueue_vol(s, 2, s->muted, 0);
+            }
+            vip_enqueue_key(s, 3, (uint8_t)(a ? 1 : 0));
         } else {
             uint8_t code = vip_button_code(arg1);
             if (code > 0) {
@@ -325,75 +395,99 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
                 vip_enqueue_key(s, code, 1);
             }
         } else {
-            /* VOL knob via IPCL(0x08, 0x02) -> VMF(0x74, 0x01) */
-            uint8_t pl[4] = { 0x81, 0x03, 0x03, (uint8_t)(a >= 0 ? 1 : 0) };
-            vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
+            /* VOL knob: direct VMF(0x3f, 0x00) primary volume update + IPCL */
+            vip_step_volume(s, a >= 0 ? 1 : -1);
         }
         vip_notify_host(s, "OK ENC\n");
     } else if (sscanf(line, "IGN %d", &a) == 1) {
         s->ign_state = (uint8_t)a;
-        uint8_t pl[4] = { 0x03, 0x03, 0x00, (uint8_t)(s->ign_state ? 1 : 0) };
-        vip_enqueue_ipcl(s, 0x01, 0x01, pl, sizeof(pl));
+        /* PA_OUT_DEV_STS: IPCL(0x01, 0x03) -> VMF(0x10, 0x03) -> pwr_agent -> VMF(0x0c, 0x04)
+         * b0 bits 1:0 = ACC (CL_S), bits 3:2 = IGN (CL_15) */
+        uint8_t dev_b0 = (uint8_t)((s->ign_state >= 2 ? 0x04 : 0x00) |
+                                   (s->ign_state >= 1 ? 0x01 : 0x00));
+        uint8_t dev_pl[5] = { 0x05, dev_b0, 0x00, 0x00, 0x00 };
+        uint8_t mode = (s->ign_state == 0) ? 2 : 3; /* 2=PWR_STATE_STANDBY, 3=PWR_STATE_RUN */
+        uint8_t pwr_pl[4] = { 0x03, mode, 0x00, (uint8_t)(s->ign_state ? 1 : 0) };
+        vip_enqueue_ipcl(s, 0x01, 0x01, pwr_pl, sizeof(pwr_pl));
+        vip_enqueue_ipcl(s, 0x01, 0x03, dev_pl, sizeof(dev_pl));
         vip_notify_host(s, "OK IGN\n");
     } else if (sscanf(line, "REV %d", &a) == 1) {
         s->rev_gear = (uint8_t)(a ? 1 : 0);
-        uint8_t pl[2] = { s->rev_gear, 0x00 };
-        vip_enqueue_ipcl(s, 0x04, 0x01, pl, sizeof(pl));
+        vip_send_car_status(s);
         vip_notify_host(s, "OK REV\n");
     } else if (sscanf(line, "SPEED %d", &a) == 1) {
         s->speed_kmh = (uint16_t)a;
-        uint8_t pl[4] = { (uint8_t)(s->speed_kmh & 0xff),
-                          (uint8_t)((s->speed_kmh >> 8) & 0xff), 0, 0 };
-        vip_enqueue_ipcl(s, 0x0c, 0x10, pl, sizeof(pl));
+        vip_send_speed_rpm(s);
         vip_notify_host(s, "OK SPEED\n");
     } else if (sscanf(line, "RPM %d", &a) == 1) {
         s->rpm = (uint16_t)a;
-        uint8_t pl[4] = { (uint8_t)(s->rpm & 0xff),
-                          (uint8_t)((s->rpm >> 8) & 0xff), 0, 0 };
-        vip_enqueue_ipcl(s, 0x0c, 0x11, pl, sizeof(pl));
+        vip_send_speed_rpm(s);
         vip_notify_host(s, "OK RPM\n");
     } else if (sscanf(line, "FUEL %d", &a) == 1) {
         s->fuel_pct = (uint8_t)a;
-        uint8_t pl[2] = { s->fuel_pct, 0 };
-        vip_enqueue_ipcl(s, 0x0c, 0x12, pl, sizeof(pl));
+        /* IPCL(0x06, 0x04) -> VMF(0xa2, 0x03) */
+        uint8_t pl[3] = { s->fuel_pct, 0, 0 };
+        vip_enqueue_ipcl(s, 0x06, 0x04, pl, sizeof(pl));
         vip_notify_host(s, "OK FUEL\n");
     } else if (sscanf(line, "TEMP %d", &a) == 1) {
         s->ext_temp_c = (int8_t)a;
-        uint8_t pl[2] = { (uint8_t)s->ext_temp_c, 0 };
-        vip_enqueue_ipcl(s, 0x0c, 0x13, pl, sizeof(pl));
+        vip_send_car_status(s);
         vip_notify_host(s, "OK TEMP\n");
     } else if (sscanf(line, "DOORS %d", &a) == 1) {
         s->doors_mask = (uint8_t)a;
-        uint8_t pl[2] = { s->doors_mask, 0 };
-        vip_enqueue_ipcl(s, 0x0c, 0x20, pl, sizeof(pl));
+        /* IPCL(0x06, 0x0c) -> VMF(0xa2, 0x09): [4, fl, fr, rl, rr, trunk, hood] */
+        uint8_t pl[7] = {
+            4,
+            (uint8_t)((s->doors_mask & 1) ? 1 : 0),
+            (uint8_t)((s->doors_mask & 2) ? 1 : 0),
+            (uint8_t)((s->doors_mask & 4) ? 1 : 0),
+            (uint8_t)((s->doors_mask & 8) ? 1 : 0),
+            (uint8_t)((s->doors_mask & 16) ? 1 : 0),
+            (uint8_t)((s->doors_mask & 32) ? 1 : 0),
+        };
+        vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
         vip_notify_host(s, "OK DOORS\n");
     } else if (sscanf(line, "LIGHTS %d", &a) == 1) {
         s->lights_mask = (uint8_t)a;
+        /* IPCL(0x06, 0x03) -> VMF(0xa2, 0x02) */
         uint8_t pl[2] = { s->lights_mask, 0 };
-        vip_enqueue_ipcl(s, 0x0c, 0x21, pl, sizeof(pl));
+        vip_enqueue_ipcl(s, 0x06, 0x03, pl, sizeof(pl));
         vip_notify_host(s, "OK LIGHTS\n");
     } else if (sscanf(line, "OPS %d %d %d %d", &a, &b, &c, &d) == 4) {
-        uint8_t pl[4] = { (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
-        vip_enqueue_ipcl(s, 0x0c, 0x30, pl, sizeof(pl));
+        /* IPCL(0x0c, 0x02) -> VMF(0x70, 0x01): 0x01=PARK_SPACE_FRONT, 0x03=PARK_SPACE_REAR */
+        uint8_t front[5] = { 0x01, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
+        uint8_t rear[5]  = { 0x03, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
+        vip_enqueue_ipcl(s, 0x0c, 0x02, front, sizeof(front));
+        vip_enqueue_ipcl(s, 0x0c, 0x02, rear, sizeof(rear));
         vip_notify_host(s, "OK OPS\n");
     } else if (sscanf(line, "CLIMATE %d %d %d %d", &a, &b, &c, &d) == 4) {
-        uint8_t pl[4] = { (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
-        vip_enqueue_ipcl(s, 0x0c, 0x40, pl, sizeof(pl));
+        uint8_t pl[5] = { 0x01, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
+        vip_enqueue_ipcl(s, 0x0c, 0x04, pl, sizeof(pl));
         vip_notify_host(s, "OK CLIMATE\n");
     } else if (sscanf(line, "SWC %31s", arg1) == 1) {
-        uint8_t code = vip_button_code(arg1);
-        if (code > 0) {
-            vip_enqueue_key(s, code, 1);
-            vip_enqueue_key(s, code, 0);
+        if (!strcmp(arg1, "VOL+")) {
+            vip_step_volume(s, 1);
+        } else if (!strcmp(arg1, "VOL-")) {
+            vip_step_volume(s, -1);
+        } else if (!strcmp(arg1, "MUTE")) {
+            s->muted = !s->muted;
+            vip_enqueue_vol(s, 2, s->muted, 0);
+        } else {
+            uint8_t code = vip_button_code(arg1);
+            if (code > 0) {
+                vip_enqueue_key(s, code, 1);
+                vip_enqueue_key(s, code, 0);
+            }
         }
         vip_notify_host(s, "OK SWC\n");
     } else if (sscanf(line, "TIME %d %d %d %d %d %d",
                       &a, &b, &c, &d, &e, &f) == 6) {
+        /* IPCL(0x06, 0x07) -> VMF(0x10, 0x06): pwr_agent_vmf_rcv_network_rtc */
         uint8_t pl[7] = {
             (uint8_t)(a - 2000), (uint8_t)b, (uint8_t)c,
             (uint8_t)d, (uint8_t)e, (uint8_t)f, 0
         };
-        vip_enqueue_ipcl(s, 0x0c, 0x01, pl, sizeof(pl));
+        vip_enqueue_ipcl(s, 0x06, 0x07, pl, sizeof(pl));
         vip_notify_host(s, "OK TIME\n");
     } else if (sscanf(line, "RAW %x %x %x %x", &a, &b, &c, &d) >= 2) {
         uint8_t pl[2] = { (uint8_t)c, (uint8_t)d };
@@ -462,6 +556,15 @@ static uint64_t vip_mmio_read(void *opaque, hwaddr offset, unsigned size)
         }
         return 0;
     }
+    if (offset == 0x24) {
+        if (s->vol_count > 0) {
+            uint32_t ev = s->vol_q[s->vol_head];
+            s->vol_head = (s->vol_head + 1) % 32;
+            s->vol_count--;
+            return ev;
+        }
+        return 0;
+    }
     return 0;
 }
 
@@ -522,6 +625,11 @@ static void vip_reset(DeviceState *dev)
     s->rev_gear = 0;
     s->fuel_pct = 75;
     s->ext_temp_c = 21;
+    s->vol_level = 10;
+    s->muted = 0;
+    s->vol_head = 0;
+    s->vol_tail = 0;
+    s->vol_count = 0;
     qemu_irq_lower(s->srq_irq);
 }
 
