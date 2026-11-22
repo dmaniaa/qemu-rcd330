@@ -47,7 +47,10 @@ struct Rcd330VipState {
     qemu_irq knob_a_irq;
     qemu_irq knob_b_irq;
     bool knob_a_level;
+    bool srq_low;
+    int knob_pending_steps;
     QEMUTimer *srq_timer;
+    QEMUTimer *knob_timer;
 
     /* SPI IPCL transfer state */
     bool cs_active;
@@ -83,7 +86,8 @@ struct Rcd330VipState {
     uint8_t lights_mask;
     uint8_t vol_level;   /* 0..30 */
     uint8_t muted;       /* 0/1 */
-    uint16_t fm_freq;    /* in 10 kHz units, e.g. 9850 = 98.50 MHz */
+    uint8_t pwr_off;     /* 0=RUN, 1=OFF_USER */
+    uint16_t fm_freq;    /* in 10 kHz units (FM) or 1 kHz units (AM) */
     uint8_t tuner_band;  /* 0=FM1, 1=FM2, 3=AM */
     char rds_ps[9];      /* 8-char RDS PS name */
     char rds_rt[73];     /* 72-char RDS RadioText */
@@ -137,14 +141,27 @@ static void vip_notify_host(Rcd330VipState *s, const char *msg)
 
 static void vip_pulse_srq(Rcd330VipState *s)
 {
-    qemu_irq_lower(s->srq_irq);
-    timer_mod(s->srq_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+    if (!s->srq_low) {
+        s->srq_low = true;
+        qemu_irq_lower(s->srq_irq);
+        timer_mod(s->srq_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+    }
 }
 
 static void vip_srq_timer_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
-    qemu_irq_raise(s->srq_irq);
+    if (s->srq_low) {
+        s->srq_low = false;
+        qemu_irq_raise(s->srq_irq);
+        if (s->q_count > 0) {
+            /* Keep line high for 2 ms before issuing next falling edge */
+            timer_mod(s->srq_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000000);
+        }
+    } else if (s->q_count > 0) {
+        vip_pulse_srq(s);
+    }
 }
 
 static void vip_enqueue_ipcl(Rcd330VipState *s, uint8_t grp, uint8_t sub,
@@ -176,24 +193,33 @@ static void vip_enqueue_ipcl(Rcd330VipState *s, uint8_t grp, uint8_t sub,
     vip_pulse_srq(s);
 }
 
+typedef struct {
+    uint16_t freq;
+    const char *ps;
+    const char *rt;
+} VipFmPreset;
+
+static const VipFmPreset vip_fm_presets[] = {
+    { 8750,  "VW RADIO", "VW RCD 330 QEMU Live FM/RDS Simulation - 87.5 MHz" },
+    { 9120,  "BAYERN 3", "BAYERN 3 - Hits & Traffic Service - 91.2 MHz" },
+    { 9580,  "RCD 330 ", "RCD 330 Desay SV / Visteon Infotainment - 95.8 MHz" },
+    { 9850,  "SWR3    ", "SWR3 - Mehr Hits, Mehr Kicks - 98.5 MHz" },
+    { 10140, "RADIO 1 ", "RADIO 1 - Digital Stereo Broadcast - 101.4 MHz" },
+    { 10460, "CLASSIC ", "CLASSIC FM - Symphony Orchestra Live - 104.6 MHz" },
+};
+
 static void vip_update_rds_from_freq(Rcd330VipState *s)
 {
-    static const struct {
-        uint16_t freq;
-        const char *ps;
-        const char *rt;
-    } presets[] = {
-        { 8750,  "VW RADIO", "VW RCD 330 QEMU Live FM/RDS Simulation - 87.5 MHz" },
-        { 9120,  "BAYERN 3", "BAYERN 3 - Hits & Traffic Service - 91.2 MHz" },
-        { 9580,  "RCD 330 ", "RCD 330 Desay SV / Visteon Infotainment - 95.8 MHz" },
-        { 9850,  "SWR3    ", "SWR3 - Mehr Hits, Mehr Kicks - 98.5 MHz" },
-        { 10140, "RADIO 1 ", "RADIO 1 - Digital Stereo Broadcast - 101.4 MHz" },
-        { 10460, "CLASSIC ", "CLASSIC FM - Symphony Orchestra Live - 104.6 MHz" },
-    };
-    for (size_t i = 0; i < ARRAY_SIZE(presets); i++) {
-        if (s->fm_freq == presets[i].freq) {
-            pstrcpy(s->rds_ps, sizeof(s->rds_ps), presets[i].ps);
-            pstrcpy(s->rds_rt, sizeof(s->rds_rt), presets[i].rt);
+    if (s->tuner_band >= 3) {
+        snprintf(s->rds_ps, sizeof(s->rds_ps), "AM %u", s->fm_freq);
+        snprintf(s->rds_rt, sizeof(s->rds_rt),
+                 "RCD 330 QEMU AM Tuner - %u kHz", s->fm_freq);
+        return;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(vip_fm_presets); i++) {
+        if (s->fm_freq == vip_fm_presets[i].freq) {
+            pstrcpy(s->rds_ps, sizeof(s->rds_ps), vip_fm_presets[i].ps);
+            pstrcpy(s->rds_rt, sizeof(s->rds_rt), vip_fm_presets[i].rt);
             return;
         }
     }
@@ -204,12 +230,40 @@ static void vip_update_rds_from_freq(Rcd330VipState *s)
              s->fm_freq / 100, s->fm_freq % 100);
 }
 
+static void vip_send_station_list(Rcd330VipState *s)
+{
+    /*
+     * IPCL(0x05, 0x00) -> VMF(0x6f, 0x00) VAMFMProxy case 0x40 (0xae28c):
+     *   [0x40, 0x01, entries...] where each 12-byte entry is:
+     *   [freq_lo, freq_hi, flags, ps[0..7], sig]
+     */
+    uint8_t list[2 + ARRAY_SIZE(vip_fm_presets) * 12];
+    memset(list, 0, sizeof(list));
+    list[0] = 0x40;
+    list[1] = 0x01;
+    for (size_t i = 0; i < ARRAY_SIZE(vip_fm_presets); i++) {
+        uint8_t *e = &list[2 + i * 12];
+        e[0] = (uint8_t)(vip_fm_presets[i].freq & 0xff);
+        e[1] = (uint8_t)((vip_fm_presets[i].freq >> 8) & 0xff);
+        e[2] = 0x03;
+        memset(&e[3], ' ', 8);
+        size_t pslen = strlen(vip_fm_presets[i].ps);
+        if (pslen > 8) {
+            pslen = 8;
+        }
+        memcpy(&e[3], vip_fm_presets[i].ps, pslen);
+        e[11] = 0x01;
+    }
+    vip_enqueue_ipcl(s, 0x05, 0x00, list, sizeof(list));
+}
+
 static void vip_send_tuner_status(Rcd330VipState *s)
 {
     /*
      * IPCL(0x05, 0x00) -> VMF(0x6f, 0x00) VAMFMProxy::RecieveVmfMsg (0xae28c):
      *   0x3d: [0x3d, freq_lo, freq_hi, ps[0..7], band, flags, state] (15 bytes)
      *   0x3f: [0x3f, rt[0..71]] (73 bytes)
+     *   0x40: station list
      */
     uint8_t st[15];
     memset(st, 0, sizeof(st));
@@ -236,6 +290,7 @@ static void vip_send_tuner_status(Rcd330VipState *s)
     }
     memcpy(&rt[1], s->rds_rt, rtlen);
     vip_enqueue_ipcl(s, 0x05, 0x00, rt, sizeof(rt));
+    vip_send_station_list(s);
 }
 
 static void vip_send_startup_handshake(Rcd330VipState *s)
@@ -270,21 +325,19 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
         if (grp == 0x01 && sub == 0x01) {
             vip_send_startup_handshake(s);
         }
-        /* Auto-handshake on first pwr_agent watchdog keepalives (IPCL 0x01:0x03) */
+        /* Auto-handshake on pwr_agent watchdog keepalives (IPCL 0x01:0x03) */
         if (grp == 0x01 && sub == 0x03) {
-            if (s->wd_handshakes_sent < 6) {
+            if (s->wd_handshakes_sent < 12) {
                 s->wd_handshakes_sent++;
                 vip_send_startup_handshake(s);
             }
         }
         /* Auto-reply to VAudioProxy::OnGetAudioModeFromVIP (0x8f:0x27 -> IPCL 0x08:0x03) */
         if ((grp == 0x02 && sub == 0x08) || (grp == 0x08 && sub == 0x03)) {
-            static const uint8_t audio_mode_reply[] = { 0x81, 0x03, 0x03, 0x01 };
-            vip_enqueue_ipcl(s, 0x08, 0x02, audio_mode_reply, sizeof(audio_mode_reply));
-            vip_send_tuner_status(s);
+            vip_send_startup_handshake(s);
         }
-        /* AM/FM Tuner control commands from VAMFMProxy (VMF 0x8f:0x22 -> IPCL 0x04:0x01) */
-        if (grp == 0x04 && sub == 0x01) {
+        /* AM/FM Tuner control commands from VAMFMProxy (VMF 0x8f:0x22 -> IPCL 0x05:0x01 per opt/vgw BIF1) */
+        if (grp == 0x05 && sub == 0x01) {
             if (plen >= 3 && pl[0] == 0x65) {
                 uint16_t fq = ((uint16_t)pl[1] << 8) | pl[2];
                 if (fq < 500) {
@@ -292,15 +345,62 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
                 }
                 if (fq >= 500) {
                     s->fm_freq = fq;
+                    if (fq < 2000) {
+                        s->tuner_band = 3;
+                    } else if (s->tuner_band >= 3) {
+                        s->tuner_band = 0;
+                    }
                     vip_update_rds_from_freq(s);
                 }
             } else if (plen >= 3 && pl[0] == 0x37) {
-                if (pl[2] == 1) {
-                    s->fm_freq = (s->fm_freq + 20 <= 10800) ? (s->fm_freq + 20) : 8750;
-                } else if (pl[2] == 2) {
-                    s->fm_freq = (s->fm_freq >= 8770) ? (s->fm_freq - 20) : 10800;
+                /* 0xad560: [0x37, is_down | ((steps & 0xff) << 1), 0x01] */
+                bool is_down = (pl[1] & 1) != 0;
+                int steps = pl[1] >> 1;
+                if (steps < 1) {
+                    steps = 1;
+                }
+                if (s->tuner_band >= 3) {
+                    int delta = steps * 9;
+                    int nf = (int)s->fm_freq + (is_down ? -delta : delta);
+                    if (nf > 1602) nf = 531;
+                    if (nf < 531) nf = 1602;
+                    s->fm_freq = (uint16_t)nf;
+                } else {
+                    int delta = steps * 10;
+                    int nf = (int)s->fm_freq + (is_down ? -delta : delta);
+                    if (nf > 10800) nf = 8750;
+                    if (nf < 8750) nf = 10800;
+                    s->fm_freq = (uint16_t)nf;
                 }
                 vip_update_rds_from_freq(s);
+            } else if (plen >= 2 && pl[0] == 0x30) {
+                /* 0xaf164: band switch */
+                s->tuner_band = pl[1];
+                if (s->tuner_band >= 3 && s->fm_freq >= 2000) {
+                    s->fm_freq = 999;
+                } else if (s->tuner_band < 3 && s->fm_freq < 2000) {
+                    s->fm_freq = 9580;
+                }
+                vip_update_rds_from_freq(s);
+                uint8_t bc[15];
+                memset(bc, 0, sizeof(bc));
+                bc[0] = 0x3e;
+                bc[1] = (uint8_t)(s->fm_freq & 0xff);
+                bc[2] = (uint8_t)((s->fm_freq >> 8) & 0xff);
+                memset(&bc[3], ' ', 8);
+                size_t pslen = strlen(s->rds_ps);
+                if (pslen > 8) {
+                    pslen = 8;
+                }
+                memcpy(&bc[3], s->rds_ps, pslen);
+                bc[11] = s->tuner_band;
+                bc[12] = 0x03;
+                bc[13] = 0x09;
+                vip_enqueue_ipcl(s, 0x05, 0x00, bc, sizeof(bc));
+            } else if (plen >= 1 && pl[0] == 0x4e) {
+                /* 0xae1f0: seek mode query -> 0x43 */
+                static const uint8_t seek_mode[2] = { 0x43, 0x00 };
+                vip_enqueue_ipcl(s, 0x05, 0x00, seek_mode, sizeof(seek_mode));
             }
             vip_send_tuner_status(s);
         }
@@ -464,6 +564,21 @@ static void vip_step_tuner_knob(Rcd330VipState *s, bool up)
     qemu_set_irq(s->knob_a_irq, next_a ? 1 : 0);
 }
 
+static void vip_knob_timer_cb(void *opaque)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    if (s->knob_pending_steps == 0) {
+        return;
+    }
+    bool up = s->knob_pending_steps > 0;
+    vip_step_tuner_knob(s, up);
+    s->knob_pending_steps += up ? -1 : 1;
+    if (s->knob_pending_steps != 0) {
+        timer_mod(s->knob_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5000000);
+    }
+}
+
 static void vip_step_volume(Rcd330VipState *s, int delta)
 {
     uint8_t old_v = s->vol_level;
@@ -485,9 +600,8 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         if (!strcmp(arg1, "POWER")) {
             if (a) {
                 /* Toggle between PWR_STATE_RUN (3) and PWR_STATE_OFF_USER (7) */
-                static uint8_t pwr_off = 0;
-                pwr_off = !pwr_off;
-                uint8_t pl[4] = { 0x03, (uint8_t)(pwr_off ? 7 : 3), 0x00,
+                s->pwr_off = !s->pwr_off;
+                uint8_t pl[4] = { 0x03, (uint8_t)(s->pwr_off ? 7 : 3), 0x00,
                                   (uint8_t)(s->ign_state ? 1 : 0) };
                 vip_enqueue_ipcl(s, 0x01, 0x01, pl, sizeof(pl));
             }
@@ -506,17 +620,26 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         vip_notify_host(s, "OK BTN\n");
     } else if (sscanf(line, "ENC %31s %d", arg1, &a) == 2) {
         if (!strcmp(arg1, "TUNE")) {
-            uint16_t code = (a >= 0) ? 7 : 8; /* 7=TuneUp, 8=TuneDown */
-            int steps = (a >= 0) ? a : -a;
-            if (steps < 1) steps = 1;
-            if (steps > 8) steps = 8;
-            for (int i = 0; i < steps; i++) {
-                vip_step_tuner_knob(s, a >= 0);
-                vip_enqueue_key(s, code, 1);
+            if (a != 0) {
+                int steps = (a > 0) ? a : -a;
+                if (steps > 8) {
+                    steps = 8;
+                }
+                vip_step_tuner_knob(s, a > 0);
+                if (steps > 1) {
+                    int rem = (a > 0) ? (steps - 1) : -(steps - 1);
+                    s->knob_pending_steps += rem;
+                    if (s->knob_pending_steps > 16) s->knob_pending_steps = 16;
+                    if (s->knob_pending_steps < -16) s->knob_pending_steps = -16;
+                    timer_mod(s->knob_timer,
+                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5000000);
+                }
             }
         } else {
             /* VOL knob: direct VMF(0x3f, 0x00) primary volume update + IPCL */
-            vip_step_volume(s, a >= 0 ? 1 : -1);
+            if (a != 0) {
+                vip_step_volume(s, a > 0 ? 1 : -1);
+            }
         }
         vip_notify_host(s, "OK ENC\n");
     } else if (sscanf(line, "IGN %d", &a) == 1) {
@@ -755,37 +878,56 @@ static void vip_realize(SSIPeripheral *dev, Error **errp)
     qdev_init_gpio_out_named(DEVICE(dev), &s->knob_a_irq, "knob-a", 1);
     qdev_init_gpio_out_named(DEVICE(dev), &s->knob_b_irq, "knob-b", 1);
     s->srq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vip_srq_timer_cb, s);
+    s->knob_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vip_knob_timer_cb, s);
     memory_region_init_io(&s->mmio, OBJECT(dev), &vip_mmio_ops, s,
                           "rcd330-vip-mmio", 0x1000);
     qemu_chr_fe_set_handlers(&s->chr, vip_chr_can_receive, vip_chr_receive,
                              NULL, NULL, s, NULL, true);
 }
 
-static void vip_reset(DeviceState *dev)
+static void vip_reset_hold(Object *obj, ResetType type)
 {
-    Rcd330VipState *s = RCD330_VIP(dev);
+    Rcd330VipState *s = RCD330_VIP(obj);
+    timer_del(s->srq_timer);
+    timer_del(s->knob_timer);
     s->phase = SPI_PHASE_HDR;
     s->hdr_idx = 0;
     s->data_idx = 0;
     s->q_head = 0;
     s->q_tail = 0;
     s->q_count = 0;
+    s->cmd_len = 0;
     s->ign_state = 2; /* CL_15 ignition on by default */
     s->rev_gear = 0;
     s->fuel_pct = 75;
     s->ext_temp_c = 21;
     s->vol_level = 10;
     s->muted = 0;
+    s->pwr_off = 0;
     s->fm_freq = 9580;
     s->tuner_band = 0;
     pstrcpy(s->rds_ps, sizeof(s->rds_ps), "RCD 330 ");
     pstrcpy(s->rds_rt, sizeof(s->rds_rt),
             "RCD 330 Desay SV / Visteon Infotainment - 95.8 MHz");
     s->wd_handshakes_sent = 0;
+    s->mmio_tx_len = 0;
+    s->mmio_rx_len = 0;
+    s->mmio_rx_pos = 0;
+    s->key_head = 0;
+    s->key_tail = 0;
+    s->key_count = 0;
     s->vol_head = 0;
     s->vol_tail = 0;
     s->vol_count = 0;
     s->knob_a_level = false;
+    s->srq_low = false;
+    s->knob_pending_steps = 0;
+}
+
+static void vip_reset_exit(Object *obj, ResetType type)
+{
+    Rcd330VipState *s = RCD330_VIP(obj);
+    /* Drive external GPIO lines in exit phase (after imx_gpio_reset clears psr in hold) */
     qemu_set_irq(s->knob_a_irq, 0);
     qemu_set_irq(s->knob_b_irq, 0);
     qemu_irq_raise(s->srq_irq);
@@ -798,6 +940,7 @@ static const Property vip_properties[] = {
 static void vip_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
     SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
 
     k->realize = vip_realize;
@@ -805,7 +948,8 @@ static void vip_class_init(ObjectClass *klass, const void *data)
     k->set_cs = vip_ssi_cs;
     k->cs_polarity = SSI_CS_NONE;
 
-    device_class_set_legacy_reset(dc, vip_reset);
+    rc->phases.hold = vip_reset_hold;
+    rc->phases.exit = vip_reset_exit;
     device_class_set_props(dc, vip_properties);
     dc->desc = "VW RCD 330 Renesas RH850 VIP MCU (SPI IPCL + CAN/Buttons)";
 }

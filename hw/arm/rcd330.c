@@ -266,15 +266,16 @@ static void rcd330_init(MachineState *machine)
                                 &mxs_stub->iomem);
 
     /*
-     * Map i.MX6 USBPHY1/2 register block (0x020c9000..0x020cafff) with
-     * CTRL/SET/CLR/TOG semantics so 5606_skoda/opt/launch.sh memtool writes
-     * (0x20c9018=0xffffffff, 0x20c9014=0x10040405) succeed cleanly.
+     * fsl-imx6 already maps native TYPE_IMX_USBPHY at 0x020c9000 (USBPHY1)
+     * and 0x020ca000 (USBPHY2), handling 5606_skoda/opt/launch.sh memtool
+     * writes to USBPHY1_TX_CLR (+0x18) and USBPHY1_TX_SET (+0x14).
+     * Map only the reserved 0x1000 gap at 0x020cb000..0x020cbfff before SNVS.
      */
-    MxsStubState *usbphy_stub = g_new0(MxsStubState, 1);
-    memory_region_init_io(&usbphy_stub->iomem, OBJECT(machine), &mxs_stub_ops,
-                          usbphy_stub, "rcd330-usbphy-stub", 0x2000);
-    memory_region_add_subregion(get_system_memory(), 0x020c9000,
-                                &usbphy_stub->iomem);
+    MxsStubState *usbphy_rsvd = g_new0(MxsStubState, 1);
+    memory_region_init_io(&usbphy_rsvd->iomem, OBJECT(machine), &mxs_stub_ops,
+                          usbphy_rsvd, "rcd330-usbphy-rsvd", 0x1000);
+    memory_region_add_subregion(get_system_memory(), 0x020cb000,
+                                &usbphy_rsvd->iomem);
 
     /* Attach ADV7182 RVC decoder stub at 0x20/0x21 on I2C1..3 */
     for (int i = 0; i < FSL_IMX6_NUM_I2CS; i++) {

@@ -70,7 +70,8 @@ static uint32_t mxt_crc24(const uint8_t *data, size_t len)
 
 static void mxt_enforce_t100_range(AtmelMxtState *s)
 {
-    s->mem[MXT_T100_ADDR + 1] = 0x83; /* CTRL: ENABLE | RPTEN */
+    s->mem[MXT_T100_ADDR + 0] = 0x83; /* CTRL: ENABLE | RPTEN */
+    s->mem[MXT_T100_ADDR + 1] &= ~0x20u; /* CFG1: keep SWITCHXY cleared */
     s->mem[MXT_T100_ADDR + 3] = 0x04; /* TCHAUX: area at +6 */
     s->mem[MXT_T100_ADDR + 13] = (MXT_WIDTH - 1) & 0xff;
     s->mem[MXT_T100_ADDR + 14] = ((MXT_WIDTH - 1) >> 8) & 0xff;
@@ -122,9 +123,20 @@ static void mxt_init_info_block(AtmelMxtState *s)
     s->mem[MXT_TABLE_END + 1] = (crc >> 8) & 0xff;
     s->mem[MXT_TABLE_END + 2] = (crc >> 16) & 0xff;
 
-    /* T100 config: tchaux = 0x04 (area at +6), xrange = 799 (0x31f) at +13..14,
-     * yrange = 479 (0x1df) at +24..25 (matching /lib/firmware/maxtouch.cfg) */
+    /* T100 config: ctrl = 0x83, cfg1 = 0x80, tchaux = 0x04 (area at +6),
+     * xrange = 799 (0x31f) at +13..14, yrange = 479 (0x1df) at +24..25
+     * (matching /lib/firmware/maxtouch.cfg) */
+    s->mem[MXT_T100_ADDR + 1] = 0x80;
     mxt_enforce_t100_range(s);
+}
+
+static inline int32_t div_round_nearest(int64_t num, int64_t den)
+{
+    if (den < 0) {
+        num = -num;
+        den = -den;
+    }
+    return (int32_t)((num >= 0 ? (num + den / 2) : (num - den / 2)) / den);
 }
 
 /*
@@ -134,6 +146,8 @@ static void mxt_init_info_block(AtmelMxtState *s)
  *   sy * 65536 = -67001 * mt_x - 250 * mt_y + 31844040
  * combined with 5624 atmel_mxt_ts driver axis mapping:
  *   mt_x = 479 - raw_y,  mt_y = 799 - raw_x
+ * Note: factory /etc/pointercal maps raw_x=0..799 to bezel-inset sx (~6..805),
+ * so sx < 6 clamps to valid raw_x = 0 while preserving unmodified /etc/pointercal.
  */
 static void mxt_screen_to_raw(int32_t sx, int32_t sy,
                               uint16_t *raw_x_out, uint16_t *raw_y_out)
@@ -143,8 +157,8 @@ static void mxt_screen_to_raw(int32_t sx, int32_t sy,
     const int64_t det = a0 * a4 - a1 * a3; /* -4444370080 */
     int64_t rhs_x = (int64_t)sx * a6 - a2;
     int64_t rhs_y = (int64_t)sy * a6 - a5;
-    int32_t mt_x = (int32_t)((rhs_x * a4 - rhs_y * a1) / det);
-    int32_t mt_y = (int32_t)((a0 * rhs_y - a3 * rhs_x) / det);
+    int32_t mt_x = div_round_nearest(rhs_x * a4 - rhs_y * a1, det);
+    int32_t mt_y = div_round_nearest(a0 * rhs_y - a3 * rhs_x, det);
     int32_t rx = (MXT_WIDTH - 1) - mt_y;
     int32_t ry = (MXT_HEIGHT - 1) - mt_x;
     if (rx < 0) rx = 0;
@@ -239,8 +253,11 @@ static int atmel_mxt_send(I2CSlave *i2c, uint8_t data)
     } else {
         if (s->reg_addr < MXT_MEM_SIZE && s->reg_addr >= MXT_T6_ADDR) {
             s->mem[s->reg_addr] = data;
-            mxt_enforce_t100_range(s);
-            /* Respond to T6 RESET / BACKUPNV / CALIBRATE commands with IRQ */
+            if (s->reg_addr >= MXT_T100_ADDR &&
+                s->reg_addr < MXT_T100_ADDR + 56) {
+                mxt_enforce_t100_range(s);
+            }
+            /* Respond to T6 RESET / BACKUPNV / CALIBRATE / REPORTALL with IRQ */
             if (s->reg_addr == MXT_T6_ADDR && data != 0) {
                 s->mem[MXT_T6_ADDR] = 0;
                 memset(&s->mem[MXT_T5_ADDR], 0, 10);
@@ -249,11 +266,15 @@ static int atmel_mxt_send(I2CSlave *i2c, uint8_t data)
                 s->mem[MXT_T44_ADDR] = 1;
                 qemu_irq_lower(s->irq);
             } else if ((s->reg_addr == MXT_T6_ADDR + 1 ||
-                        s->reg_addr == MXT_T6_ADDR + 2) && data != 0) {
+                        s->reg_addr == MXT_T6_ADDR + 2 ||
+                        s->reg_addr == MXT_T6_ADDR + 3) && data != 0) {
                 s->mem[s->reg_addr] = 0;
                 memset(&s->mem[MXT_T5_ADDR], 0, 10);
                 s->mem[MXT_T5_ADDR] = 1;      /* T6 report_id = 1 */
-                s->mem[MXT_T5_ADDR + 1] = 0x00; /* Done */
+                s->mem[MXT_T5_ADDR + 1] = 0x00; /* Done / CRC report */
+                s->mem[MXT_T5_ADDR + 2] = s->mem[MXT_TABLE_END + 0];
+                s->mem[MXT_T5_ADDR + 3] = s->mem[MXT_TABLE_END + 1];
+                s->mem[MXT_T5_ADDR + 4] = s->mem[MXT_TABLE_END + 2];
                 s->mem[MXT_T44_ADDR] = 1;
                 qemu_irq_lower(s->irq);
             }
@@ -314,23 +335,33 @@ static void atmel_mxt_realize(DeviceState *dev, Error **errp)
     qemu_input_handler_activate(s->input_handler);
 }
 
-static void atmel_mxt_reset(DeviceState *dev)
+static void atmel_mxt_reset_hold(Object *obj, ResetType type)
 {
-    AtmelMxtState *s = ATMEL_MXT(dev);
+    AtmelMxtState *s = ATMEL_MXT(obj);
     mxt_init_info_block(s);
+    s->addr_bytes = 0;
+    s->reg_addr = 0;
     s->touching = false;
     s->prev_touching = false;
     s->dirty = false;
+}
+
+static void atmel_mxt_reset_exit(Object *obj, ResetType type)
+{
+    AtmelMxtState *s = ATMEL_MXT(obj);
+    /* Raise active-low IRQ in exit phase (after imx_gpio_reset zeros psr in hold) */
     qemu_irq_raise(s->irq);
 }
 
 static void atmel_mxt_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
 
     dc->realize = atmel_mxt_realize;
-    device_class_set_legacy_reset(dc, atmel_mxt_reset);
+    rc->phases.hold = atmel_mxt_reset_hold;
+    rc->phases.exit = atmel_mxt_reset_exit;
     k->event = atmel_mxt_event;
     k->recv = atmel_mxt_recv;
     k->send = atmel_mxt_send;
