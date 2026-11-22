@@ -313,6 +313,15 @@ static void rcd330_init(MachineState *machine)
             if (spi_bus) {
                 DeviceState *vip = qdev_new("rcd330-vip");
                 qdev_realize_and_unref(vip, BUS(spi_bus), &error_fatal);
+                qdev_connect_gpio_out_named(
+                    vip, "srq", 0,
+                    qdev_get_gpio_in(DEVICE(&s->soc.gpio[1]), 8));
+                qdev_connect_gpio_out_named(
+                    vip, "knob-a", 0,
+                    qdev_get_gpio_in(DEVICE(&s->soc.gpio[2]), 24));
+                qdev_connect_gpio_out_named(
+                    vip, "knob-b", 0,
+                    qdev_get_gpio_in(DEVICE(&s->soc.gpio[2]), 25));
                 memory_region_add_subregion(get_system_memory(), 0x021fc000,
                                             rcd330_vip_mmio(vip));
             }

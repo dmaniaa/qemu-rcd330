@@ -43,6 +43,9 @@ struct Rcd330VipState {
 
     CharFrontend chr;
     qemu_irq srq_irq;
+    qemu_irq knob_a_irq;
+    qemu_irq knob_b_irq;
+    bool knob_a_level;
     QEMUTimer *srq_timer;
 
     /* SPI IPCL transfer state */
@@ -128,14 +131,14 @@ static void vip_notify_host(Rcd330VipState *s, const char *msg)
 
 static void vip_pulse_srq(Rcd330VipState *s)
 {
-    qemu_irq_raise(s->srq_irq);
+    qemu_irq_lower(s->srq_irq);
     timer_mod(s->srq_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
 }
 
 static void vip_srq_timer_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
-    qemu_irq_lower(s->srq_irq);
+    qemu_irq_raise(s->srq_irq);
 }
 
 static void vip_enqueue_ipcl(Rcd330VipState *s, uint8_t grp, uint8_t sub,
@@ -345,6 +348,15 @@ static void vip_send_speed_rpm(Rcd330VipState *s)
     vip_enqueue_ipcl(s, 0x06, 0x00, pl, sizeof(pl));
 }
 
+static void vip_step_tuner_knob(Rcd330VipState *s, bool up)
+{
+    bool next_a = !s->knob_a_level;
+    bool next_b = up ? !next_a : next_a;
+    qemu_set_irq(s->knob_b_irq, next_b ? 1 : 0);
+    s->knob_a_level = next_a;
+    qemu_set_irq(s->knob_a_irq, next_a ? 1 : 0);
+}
+
 static void vip_step_volume(Rcd330VipState *s, int delta)
 {
     uint8_t old_v = s->vol_level;
@@ -392,6 +404,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             if (steps < 1) steps = 1;
             if (steps > 8) steps = 8;
             for (int i = 0; i < steps; i++) {
+                vip_step_tuner_knob(s, a >= 0);
                 vip_enqueue_key(s, code, 1);
             }
         } else {
@@ -605,6 +618,8 @@ static void vip_realize(SSIPeripheral *dev, Error **errp)
     Rcd330VipState *s = RCD330_VIP(dev);
 
     qdev_init_gpio_out_named(DEVICE(dev), &s->srq_irq, "srq", 1);
+    qdev_init_gpio_out_named(DEVICE(dev), &s->knob_a_irq, "knob-a", 1);
+    qdev_init_gpio_out_named(DEVICE(dev), &s->knob_b_irq, "knob-b", 1);
     s->srq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vip_srq_timer_cb, s);
     memory_region_init_io(&s->mmio, OBJECT(dev), &vip_mmio_ops, s,
                           "rcd330-vip-mmio", 0x1000);
@@ -630,7 +645,10 @@ static void vip_reset(DeviceState *dev)
     s->vol_head = 0;
     s->vol_tail = 0;
     s->vol_count = 0;
-    qemu_irq_lower(s->srq_irq);
+    s->knob_a_level = false;
+    qemu_set_irq(s->knob_a_irq, 0);
+    qemu_set_irq(s->knob_b_irq, 0);
+    qemu_irq_raise(s->srq_irq);
 }
 
 static const Property vip_properties[] = {
