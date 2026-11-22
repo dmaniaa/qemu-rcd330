@@ -560,6 +560,13 @@ static uint64_t vip_mmio_read(void *opaque, hwaddr offset, unsigned size)
         }
         return 0;
     }
+    if (offset == 0x18) {
+        uint32_t st = 0;
+        if (s->q_count > 0) st |= 1u;
+        if (s->key_count > 0) st |= 2u;
+        if (s->vol_count > 0) st |= 4u;
+        return st;
+    }
     if (offset == 0x20) {
         if (s->key_count > 0) {
             uint32_t ev = s->key_q[s->key_head];
@@ -596,6 +603,7 @@ static void vip_mmio_write(void *opaque, hwaddr offset, uint64_t val, unsigned s
             uint16_t flen = ((uint16_t)s->mmio_tx_buf[0] << 8) | s->mmio_tx_buf[1];
             if (flen >= 6 && flen <= s->mmio_tx_len) {
                 vip_handle_host_frame(s, s->mmio_tx_buf + 2, flen - 4);
+                vip_pulse_srq(s);
             }
         }
         s->mmio_tx_len = 0;
