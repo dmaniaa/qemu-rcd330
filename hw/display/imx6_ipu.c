@@ -56,9 +56,11 @@ struct IMX6IPUState {
     QEMUTimer *vsync_timer;
 
     uint32_t *regs;
+    uint32_t *rgb565_lut;
     uint8_t *fb_buf;
     uint8_t *prev_fb;
     uint32_t fb_buf_size;
+    int prev_bpp;
     bool have_prev_fb;
 };
 
@@ -223,57 +225,67 @@ static bool imx6_ipu_gfx_update(void *opaque)
         surface_height(surface) != RCD330_HEIGHT) {
         qemu_console_resize(s->con, RCD330_WIDTH, RCD330_HEIGHT);
         surface = qemu_console_surface(s->con);
+        s->have_prev_fb = false;
     }
 
     int bpp = 16;
     uint32_t fb_phys = imx6_ipu_get_fb_addr(s, &bpp);
-    uint32_t frame_bytes = RCD330_WIDTH * RCD330_HEIGHT * (bpp / 8);
+    uint32_t row_bytes = RCD330_WIDTH * (bpp / 8);
+    uint32_t frame_bytes = row_bytes * RCD330_HEIGHT;
 
     if (dma_memory_read(&address_space_memory, fb_phys, s->fb_buf,
                         frame_bytes, MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
         return false;
     }
 
-    if (s->have_prev_fb && memcmp(s->fb_buf, s->prev_fb, frame_bytes) == 0) {
-        return false;
-    }
-    memcpy(s->prev_fb, s->fb_buf, frame_bytes);
-    s->have_prev_fb = true;
-
     uint32_t *dst = (uint32_t *)surface_data(surface);
     int dst_stride = surface_stride(surface) / 4;
+    bool full_redraw = !s->have_prev_fb || s->prev_bpp != bpp;
+    int min_dirty_y = RCD330_HEIGHT;
+    int max_dirty_y = -1;
 
-    if (bpp == 16) {
-        const uint16_t *src = (const uint16_t *)s->fb_buf;
-        for (int y = 0; y < RCD330_HEIGHT; y++) {
+    for (int y = 0; y < RCD330_HEIGHT; y++) {
+        const uint8_t *row_cur = s->fb_buf + (size_t)y * row_bytes;
+        uint8_t *row_prev = s->prev_fb + (size_t)y * row_bytes;
+
+        if (!full_redraw && memcmp(row_cur, row_prev, row_bytes) == 0) {
+            continue;
+        }
+
+        if (y < min_dirty_y) {
+            min_dirty_y = y;
+        }
+        max_dirty_y = y;
+        memcpy(row_prev, row_cur, row_bytes);
+
+        uint32_t *dst_row = &dst[y * dst_stride];
+        if (bpp == 16) {
+            const uint16_t *src_row = (const uint16_t *)row_cur;
             for (int x = 0; x < RCD330_WIDTH; x++) {
-                uint16_t p = src[y * RCD330_WIDTH + x];
-                uint8_t r = ((p >> 11) & 0x1f) * 255 / 31;
-                uint8_t g = ((p >> 5) & 0x3f) * 255 / 63;
-                uint8_t b = (p & 0x1f) * 255 / 31;
-                dst[y * dst_stride + x] = 0xff000000u | (r << 16) | (g << 8) | b;
+                dst_row[x] = s->rgb565_lut[src_row[x]];
             }
-        }
-    } else if (bpp == 32) {
-        const uint32_t *src = (const uint32_t *)s->fb_buf;
-        for (int y = 0; y < RCD330_HEIGHT; y++) {
-            memcpy(&dst[y * dst_stride], &src[y * RCD330_WIDTH],
-                   RCD330_WIDTH * 4);
-        }
-    } else {
-        const uint8_t *src = s->fb_buf;
-        for (int y = 0; y < RCD330_HEIGHT; y++) {
+        } else if (bpp == 32) {
+            memcpy(dst_row, row_cur, RCD330_WIDTH * 4);
+        } else {
             for (int x = 0; x < RCD330_WIDTH; x++) {
-                int idx = (y * RCD330_WIDTH + x) * 3;
-                dst[y * dst_stride + x] = 0xff000000u |
-                                          (src[idx + 2] << 16) |
-                                          (src[idx + 1] << 8) |
-                                          src[idx];
+                int idx = x * 3;
+                dst_row[x] = 0xff000000u |
+                             ((uint32_t)row_cur[idx + 2] << 16) |
+                             ((uint32_t)row_cur[idx + 1] << 8) |
+                             row_cur[idx];
             }
         }
     }
 
-    qemu_console_update(s->con, 0, 0, RCD330_WIDTH, RCD330_HEIGHT);
+    s->have_prev_fb = true;
+    s->prev_bpp = bpp;
+
+    if (max_dirty_y < 0) {
+        return false;
+    }
+
+    qemu_console_update(s->con, 0, min_dirty_y, RCD330_WIDTH,
+                        max_dirty_y - min_dirty_y + 1);
     return true;
 }
 
@@ -286,9 +298,17 @@ static void imx6_ipu_realize(DeviceState *dev, Error **errp)
     IMX6IPUState *s = IMX6_IPU(dev);
 
     s->regs = g_new0(uint32_t, IMX6_IPU_REG_WORDS);
+    s->rgb565_lut = g_new(uint32_t, 65536);
+    for (uint32_t p = 0; p < 65536; p++) {
+        uint32_t r = ((p >> 11) & 0x1f) * 255 / 31;
+        uint32_t g = ((p >> 5) & 0x3f) * 255 / 63;
+        uint32_t b = (p & 0x1f) * 255 / 31;
+        s->rgb565_lut[p] = 0xff000000u | (r << 16) | (g << 8) | b;
+    }
     s->fb_buf_size = RCD330_WIDTH * RCD330_HEIGHT * 4;
     s->fb_buf = g_malloc0(s->fb_buf_size);
     s->prev_fb = g_malloc0(s->fb_buf_size);
+    s->prev_bpp = 0;
     s->have_prev_fb = false;
 
     memory_region_init_io(&s->iomem, OBJECT(dev), &imx6_ipu_ops, s,
@@ -306,6 +326,8 @@ static void imx6_ipu_reset(DeviceState *dev)
 {
     IMX6IPUState *s = IMX6_IPU(dev);
     memset(s->regs, 0, IMX6_IPU_SIZE);
+    s->prev_bpp = 0;
+    s->have_prev_fb = false;
 }
 
 static void imx6_ipu_class_init(ObjectClass *klass, const void *data)
