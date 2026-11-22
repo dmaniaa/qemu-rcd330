@@ -68,6 +68,16 @@ static uint32_t mxt_crc24(const uint8_t *data, size_t len)
     return crc & 0xffffff;
 }
 
+static void mxt_enforce_t100_range(AtmelMxtState *s)
+{
+    s->mem[MXT_T100_ADDR + 1] = 0x83; /* CTRL: ENABLE | RPTEN */
+    s->mem[MXT_T100_ADDR + 3] = 0x04; /* TCHAUX: area at +6 */
+    s->mem[MXT_T100_ADDR + 13] = (MXT_WIDTH - 1) & 0xff;
+    s->mem[MXT_T100_ADDR + 14] = ((MXT_WIDTH - 1) >> 8) & 0xff;
+    s->mem[MXT_T100_ADDR + 24] = (MXT_HEIGHT - 1) & 0xff;
+    s->mem[MXT_T100_ADDR + 25] = ((MXT_HEIGHT - 1) >> 8) & 0xff;
+}
+
 static void mxt_init_info_block(AtmelMxtState *s)
 {
     memset(s->mem, 0, sizeof(s->mem));
@@ -114,11 +124,35 @@ static void mxt_init_info_block(AtmelMxtState *s)
 
     /* T100 config: tchaux = 0x04 (area at +6), xrange = 799 (0x31f) at +13..14,
      * yrange = 479 (0x1df) at +24..25 (matching /lib/firmware/maxtouch.cfg) */
-    s->mem[MXT_T100_ADDR + 3] = 0x04;
-    s->mem[MXT_T100_ADDR + 13] = (MXT_WIDTH - 1) & 0xff;
-    s->mem[MXT_T100_ADDR + 14] = ((MXT_WIDTH - 1) >> 8) & 0xff;
-    s->mem[MXT_T100_ADDR + 24] = (MXT_HEIGHT - 1) & 0xff;
-    s->mem[MXT_T100_ADDR + 25] = ((MXT_HEIGHT - 1) >> 8) & 0xff;
+    mxt_enforce_t100_range(s);
+}
+
+/*
+ * Inverts the factory /etc/pointercal linear transform:
+ *   a = [775, -66330, 53052216, -67001, -250, 31844040, 65536]
+ *   sx * 65536 =  775 * mt_x - 66330 * mt_y + 53052216
+ *   sy * 65536 = -67001 * mt_x - 250 * mt_y + 31844040
+ * combined with 5624 atmel_mxt_ts driver axis mapping:
+ *   mt_x = 479 - raw_y,  mt_y = 799 - raw_x
+ */
+static void mxt_screen_to_raw(int32_t sx, int32_t sy,
+                              uint16_t *raw_x_out, uint16_t *raw_y_out)
+{
+    const int64_t a0 = 775, a1 = -66330, a2 = 53052216;
+    const int64_t a3 = -67001, a4 = -250, a5 = 31844040, a6 = 65536;
+    const int64_t det = a0 * a4 - a1 * a3; /* -4444370080 */
+    int64_t rhs_x = (int64_t)sx * a6 - a2;
+    int64_t rhs_y = (int64_t)sy * a6 - a5;
+    int32_t mt_x = (int32_t)((rhs_x * a4 - rhs_y * a1) / det);
+    int32_t mt_y = (int32_t)((a0 * rhs_y - a3 * rhs_x) / det);
+    int32_t rx = (MXT_WIDTH - 1) - mt_y;
+    int32_t ry = (MXT_HEIGHT - 1) - mt_x;
+    if (rx < 0) rx = 0;
+    if (rx >= MXT_WIDTH) rx = MXT_WIDTH - 1;
+    if (ry < 0) ry = 0;
+    if (ry >= MXT_HEIGHT) ry = MXT_HEIGHT - 1;
+    *raw_x_out = (uint16_t)rx;
+    *raw_y_out = (uint16_t)ry;
 }
 
 static void mxt_push_touch_msg(AtmelMxtState *s)
@@ -149,14 +183,17 @@ static void mxt_push_touch_msg(AtmelMxtState *s)
     }
     s->prev_touching = s->touching;
 
+    uint16_t raw_x = 0, raw_y = 0;
+    mxt_screen_to_raw(s->cur_x, s->cur_y, &raw_x, &raw_y);
+
     uint8_t *t5 = &s->mem[MXT_T5_ADDR];
     memset(t5, 0, 10);
     t5[0] = 4; /* report_id for T100 finger 0 (t100_reportid_min=2 + 2) */
     t5[1] = detect | (1 << 4) | event;
-    t5[2] = s->cur_x & 0xff;
-    t5[3] = (s->cur_x >> 8) & 0xff;
-    t5[4] = s->cur_y & 0xff;
-    t5[5] = (s->cur_y >> 8) & 0xff;
+    t5[2] = raw_x & 0xff;
+    t5[3] = (raw_x >> 8) & 0xff;
+    t5[4] = raw_y & 0xff;
+    t5[5] = (raw_y >> 8) & 0xff;
     t5[6] = 10; /* touch area */
     t5[7] = s->touching ? 50 : 0; /* amplitude */
 
@@ -202,6 +239,7 @@ static int atmel_mxt_send(I2CSlave *i2c, uint8_t data)
     } else {
         if (s->reg_addr < MXT_MEM_SIZE && s->reg_addr >= MXT_T6_ADDR) {
             s->mem[s->reg_addr] = data;
+            mxt_enforce_t100_range(s);
             /* Respond to T6 RESET / BACKUPNV / CALIBRATE commands with IRQ */
             if (s->reg_addr == MXT_T6_ADDR && data != 0) {
                 s->mem[MXT_T6_ADDR] = 0;
