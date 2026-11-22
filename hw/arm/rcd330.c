@@ -265,6 +265,17 @@ static void rcd330_init(MachineState *machine)
     memory_region_add_subregion(get_system_memory(), 0x00112000,
                                 &mxs_stub->iomem);
 
+    /*
+     * Map i.MX6 USBPHY1/2 register block (0x020c9000..0x020cafff) with
+     * CTRL/SET/CLR/TOG semantics so 5606_skoda/opt/launch.sh memtool writes
+     * (0x20c9018=0xffffffff, 0x20c9014=0x10040405) succeed cleanly.
+     */
+    MxsStubState *usbphy_stub = g_new0(MxsStubState, 1);
+    memory_region_init_io(&usbphy_stub->iomem, OBJECT(machine), &mxs_stub_ops,
+                          usbphy_stub, "rcd330-usbphy-stub", 0x2000);
+    memory_region_add_subregion(get_system_memory(), 0x020c9000,
+                                &usbphy_stub->iomem);
+
     /* Attach ADV7182 RVC decoder stub at 0x20/0x21 on I2C1..3 */
     for (int i = 0; i < FSL_IMX6_NUM_I2CS; i++) {
         I2CBus *i2c = I2C_BUS(QLIST_FIRST(&DEVICE(&s->soc.i2c[i])->child_bus));
