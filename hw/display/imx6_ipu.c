@@ -235,7 +235,7 @@ static bool imx6_ipu_gfx_update(void *opaque)
 
     if (dma_memory_read(&address_space_memory, fb_phys, s->fb_buf,
                         frame_bytes, MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-        return false;
+        return true;
     }
 
     uint32_t *dst = (uint32_t *)surface_data(surface);
@@ -281,7 +281,7 @@ static bool imx6_ipu_gfx_update(void *opaque)
     s->prev_bpp = bpp;
 
     if (max_dirty_y < 0) {
-        return false;
+        return true;
     }
 
     qemu_console_update(s->con, 0, min_dirty_y, RCD330_WIDTH,
