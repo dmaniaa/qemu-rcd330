@@ -328,6 +328,16 @@ static void imx6_ipu_reset(DeviceState *dev)
     memset(s->regs, 0, IMX6_IPU_SIZE);
     s->prev_bpp = 0;
     s->have_prev_fb = false;
+    if (s->con) {
+        DisplaySurface *surface = qemu_console_surface(s->con);
+        if (surface) {
+            memset(surface_data(surface), 0,
+                   (size_t)surface_stride(surface) * surface_height(surface));
+            qemu_console_update(s->con, 0, 0,
+                                surface_width(surface),
+                                surface_height(surface));
+        }
+    }
 }
 
 static void imx6_ipu_class_init(ObjectClass *klass, const void *data)

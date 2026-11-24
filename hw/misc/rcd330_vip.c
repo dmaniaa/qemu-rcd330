@@ -16,6 +16,7 @@
 #include "qemu/cutils.h"
 #include "chardev/char-fe.h"
 #include "system/memory.h"
+#include "system/runstate.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
@@ -52,6 +53,10 @@ struct Rcd330VipState {
     int knob_pending_steps;
     QEMUTimer *srq_timer;
     QEMUTimer *knob_timer;
+    QEMUTimer *pwr_hold_timer;
+    bool pwr_btn_down;
+    bool pwr_reboot_fired;
+    uint16_t held_keys_mask;
 
     /* SPI IPCL transfer state */
     bool cs_active;
@@ -940,6 +945,18 @@ static int vip_parse_hex_bytes(const char *hex, uint8_t *out, int max_len)
     return count;
 }
 
+static void vip_pwr_hold_timer_cb(void *opaque)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    if (!s->pwr_btn_down) {
+        return;
+    }
+    s->pwr_reboot_fired = true;
+    s->pwr_btn_down = false;
+    vip_notify_host(s, "REBOOT POWER_10S\n");
+    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+}
+
 static void vip_process_cmd(Rcd330VipState *s, const char *line)
 {
     char cmd[32] = {0};
@@ -949,8 +966,20 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     if (sscanf(line, "BTN %63s %d", arg1, &a) == 2) {
         if (!strcmp(arg1, "POWER")) {
             if (a) {
-                s->pwr_off = !s->pwr_off;
-                vip_send_power_state(s);
+                if (!s->pwr_btn_down) {
+                    s->pwr_btn_down = true;
+                    s->pwr_reboot_fired = false;
+                    timer_mod(s->pwr_hold_timer,
+                              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 10000);
+                }
+            } else {
+                timer_del(s->pwr_hold_timer);
+                if (s->pwr_btn_down && !s->pwr_reboot_fired) {
+                    s->pwr_off = !s->pwr_off;
+                    vip_send_power_state(s);
+                }
+                s->pwr_btn_down = false;
+                s->pwr_reboot_fired = false;
             }
         } else if (!strcmp(arg1, "MUTE")) {
             if (a) {
@@ -958,8 +987,14 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             }
         } else {
             uint8_t code = vip_button_code(s, arg1);
-            if (code > 0) {
-                vip_enqueue_key(s, code, (uint8_t)(a ? 1 : 0));
+            if (code > 0 && code < 16) {
+                uint8_t val = (uint8_t)(a ? 1 : 0);
+                if (val) {
+                    s->held_keys_mask |= (uint16_t)(1u << code);
+                } else {
+                    s->held_keys_mask &= (uint16_t)~(1u << code);
+                }
+                vip_enqueue_key(s, code, val);
             }
         }
         vip_notify_host(s, "OK BTN\n");
@@ -1207,6 +1242,24 @@ static void vip_chr_receive(void *opaque, const uint8_t *buf, int size)
     }
 }
 
+static void vip_chr_event(void *opaque, QEMUChrEvent event)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    if (event == CHR_EVENT_CLOSED) {
+        timer_del(s->pwr_hold_timer);
+        s->pwr_btn_down = false;
+        s->pwr_reboot_fired = false;
+        if (s->held_keys_mask != 0) {
+            for (uint16_t code = 1; code < 16; code++) {
+                if (s->held_keys_mask & (1u << code)) {
+                    vip_enqueue_key(s, code, 0);
+                }
+            }
+            s->held_keys_mask = 0;
+        }
+    }
+}
+
 static uint64_t vip_mmio_read(void *opaque, hwaddr offset, unsigned size)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
@@ -1285,27 +1338,52 @@ MemoryRegion *rcd330_vip_mmio(DeviceState *dev)
 static void vip_realize(SSIPeripheral *dev, Error **errp)
 {
     Rcd330VipState *s = RCD330_VIP(dev);
+    static const uint8_t default_pq_coding[7] = {
+        0x0e, 0x00, 0x04, 0x40, 0x04, 0x00, 0x13
+    };
 
     qdev_init_gpio_out_named(DEVICE(dev), &s->srq_irq, "srq", 1);
     qdev_init_gpio_out_named(DEVICE(dev), &s->knob_a_irq, "knob-a", 1);
     qdev_init_gpio_out_named(DEVICE(dev), &s->knob_b_irq, "knob-b", 1);
     s->srq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vip_srq_timer_cb, s);
     s->knob_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vip_knob_timer_cb, s);
+    s->pwr_hold_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                     vip_pwr_hold_timer_cb, s);
+
+    /* Non-volatile RH850 VIP EEPROM defaults (preserved across SoC resets) */
+    s->platform = 1;  /* PQ */
+    s->brand = 2;     /* VW */
+    s->vehicle = 0x13;/* VW370 */
+    s->can_speed = 1; /* HS 500k */
+    pstrcpy(s->part_num, sizeof(s->part_num), "6RD035187B ");
+    pstrcpy(s->hw_ver, sizeof(s->hw_ver), "541");
+    pstrcpy(s->serial_num, sizeof(s->serial_num), "VWZ1Z2R3300001");
+    memset(s->coding, 0, sizeof(s->coding));
+    memcpy(s->coding, default_pq_coding, sizeof(default_pq_coding));
+    s->coding_len = sizeof(default_pq_coding);
+    s->speakers = 4;
+    s->eng_mode = 0;
+    s->ops_sensors[0] = 4;
+    s->ops_sensors[1] = 4;
+    s->ops_sensors[2] = 0;
+    s->ops_sensors[3] = 0;
+
     memory_region_init_io(&s->mmio, OBJECT(dev), &vip_mmio_ops, s,
                           "rcd330-vip-mmio", 0x1000);
     qemu_chr_fe_set_handlers(&s->chr, vip_chr_can_receive, vip_chr_receive,
-                             NULL, NULL, s, NULL, true);
+                             vip_chr_event, NULL, s, NULL, true);
 }
 
 static void vip_reset_hold(Object *obj, ResetType type)
 {
     Rcd330VipState *s = RCD330_VIP(obj);
-    static const uint8_t default_pq_coding[7] = {
-        0x0e, 0x00, 0x04, 0x40, 0x04, 0x00, 0x13
-    };
 
     timer_del(s->srq_timer);
     timer_del(s->knob_timer);
+    timer_del(s->pwr_hold_timer);
+    s->pwr_btn_down = false;
+    s->pwr_reboot_fired = false;
+    s->held_keys_mask = 0;
     s->phase = SPI_PHASE_HDR;
     s->hdr_idx = 0;
     s->data_idx = 0;
@@ -1328,23 +1406,6 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->audio_sec = 0x01;
     s->audio_main_page = 0x01;
     s->audio_sub_page = 0x00;
-
-    s->platform = 1;  /* PQ */
-    s->brand = 2;     /* VW */
-    s->vehicle = 0x13;/* VW370 */
-    s->can_speed = 1; /* HS 500k */
-    pstrcpy(s->part_num, sizeof(s->part_num), "6RD035187B ");
-    pstrcpy(s->hw_ver, sizeof(s->hw_ver), "541");
-    pstrcpy(s->serial_num, sizeof(s->serial_num), "VWZ1Z2R3300001");
-    memset(s->coding, 0, sizeof(s->coding));
-    memcpy(s->coding, default_pq_coding, sizeof(default_pq_coding));
-    s->coding_len = sizeof(default_pq_coding);
-    s->speakers = 4;
-    s->eng_mode = 0;
-    s->ops_sensors[0] = 4;
-    s->ops_sensors[1] = 4;
-    s->ops_sensors[2] = 0;
-    s->ops_sensors[3] = 0;
 
     s->fm_freq = 9580;
     s->tuner_band = 0;
