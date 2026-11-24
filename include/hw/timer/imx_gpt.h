@@ -56,6 +56,7 @@
 #define GPT_CR_CLKSRC_MASK  (0x7)
 
 #define GPT_CR_FRR    (1 << 9)  /* Freerun or Restart */
+#define GPT_CR_EN_24M (1 << 10) /* Enable 24MHz crystal clock input (i.MX6DL+) */
 #define GPT_CR_SWR    (1 << 15) /* Software Reset */
 #define GPT_CR_IM1    (3 << 16) /* Input capture channel 1 mode (2 bits) */
 #define GPT_CR_IM2    (3 << 18) /* Input capture channel 2 mode (2 bits) */
@@ -65,6 +66,10 @@
 #define GPT_CR_FO1    (1 << 29) /* Force Output Compare Channel 1 */
 #define GPT_CR_FO2    (1 << 30) /* Force Output Compare Channel 2 */
 #define GPT_CR_FO3    (1 << 31) /* Force Output Compare Channel 3 */
+
+#define GPT_PR_PRESCALER_MASK     (0xfff)
+#define GPT_PR_PRESCALER24M_SHIFT (12)
+#define GPT_PR_PRESCALER24M_MASK  (0xf)
 
 #define GPT_SR_OF1  (1 << 0)
 #define GPT_SR_OF2  (1 << 1)
@@ -114,6 +119,8 @@ struct IMXGPTState {
     uint32_t next_int;
 
     uint32_t freq;
+    int64_t frr_base_ns;
+    uint32_t frr_base_cnt;
 
     qemu_irq irq;
 

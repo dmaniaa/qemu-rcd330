@@ -21,6 +21,7 @@
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "trace.h"
 
 static const char *imx_gpt_reg_name(uint32_t reg)
@@ -151,19 +152,64 @@ static const IMXClk imx8mm_gpt_clocks[] = {
     CLK_NONE,      /* 111 not defined */
 };
 
+static bool imx_gpt_is_frr_running(const IMXGPTState *s)
+{
+    return (s->cr & GPT_CR_EN) && (s->cr & GPT_CR_FRR) && s->freq > 0;
+}
+
+static void imx_gpt_anchor_frr(IMXGPTState *s, uint32_t cnt)
+{
+    s->frr_base_cnt = cnt;
+    s->frr_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+static uint32_t imx_gpt_update_count(IMXGPTState *s)
+{
+    if (imx_gpt_is_frr_running(s)) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t delta_ns = now - s->frr_base_ns;
+        if (delta_ns > 0) {
+            uint64_t ticks = muldiv64((uint64_t)delta_ns, s->freq,
+                                      NANOSECONDS_PER_SECOND);
+            s->cnt = s->frr_base_cnt + (uint32_t)ticks;
+        } else {
+            s->cnt = s->frr_base_cnt;
+        }
+        return s->cnt;
+    }
+
+    s->cnt = s->next_timeout - (uint32_t)ptimer_get_count(s->timer);
+
+    return s->cnt;
+}
+
 /* Must be called from within ptimer_transaction_begin/commit block */
 static void imx_gpt_set_freq(IMXGPTState *s)
 {
     uint32_t clksrc = extract32(s->cr, GPT_CR_CLKSRC_SHIFT, 3);
+    uint32_t prescaler = (s->pr & GPT_PR_PRESCALER_MASK) + 1;
+    uint32_t base_freq;
 
-    s->freq = imx_ccm_get_clock_frequency(s->ccm,
-                                          s->clocks[clksrc]) / (1 + s->pr);
+    if ((s->cr & GPT_CR_EN_24M) && s->clocks[clksrc] == CLK_HIGH_DIV) {
+        /*
+         * On i.MX6DL / i.MX6Q Rev 1.2+, CLKSRC=5 with CR.EN_24M=1 selects the
+         * 24 MHz crystal divided by (PR.PRESCALER24M + 1) and (PR.PRESCALER + 1).
+         */
+        uint32_t prescaler24m =
+            extract32(s->pr, GPT_PR_PRESCALER24M_SHIFT, 4) + 1;
+        base_freq = imx_ccm_get_clock_frequency(s->ccm, CLK_HIGH) / prescaler24m;
+    } else {
+        base_freq = imx_ccm_get_clock_frequency(s->ccm, s->clocks[clksrc]);
+    }
+
+    s->freq = base_freq / prescaler;
 
     trace_imx_gpt_set_freq(clksrc, s->freq);
 
     if (s->freq) {
         ptimer_set_freq(s->timer, s->freq);
     }
+    imx_gpt_anchor_frr(s, s->cnt);
 }
 
 static void imx_gpt_update_int(IMXGPTState *s)
@@ -173,13 +219,6 @@ static void imx_gpt_update_int(IMXGPTState *s)
     } else {
         qemu_irq_lower(s->irq);
     }
-}
-
-static uint32_t imx_gpt_update_count(IMXGPTState *s)
-{
-    s->cnt = s->next_timeout - (uint32_t)ptimer_get_count(s->timer);
-
-    return s->cnt;
 }
 
 static inline uint32_t imx_gpt_find_limit(uint32_t count, uint32_t reg,
@@ -252,7 +291,7 @@ static void imx_gpt_compute_next_timeout(IMXGPTState *s, bool event)
     }
 
     /* the new range to count down from */
-    limit = timeout - imx_gpt_update_count(s);
+    limit = (long long)timeout - (long long)imx_gpt_update_count(s);
 
     if (limit < 0) {
         /*
@@ -266,6 +305,9 @@ static void imx_gpt_compute_next_timeout(IMXGPTState *s, bool event)
 
         imx_gpt_update_int(s);
     } else {
+        if (limit == 0 && imx_gpt_is_frr_running(s)) {
+            limit = 1;
+        }
         /* New timeout value */
         s->next_timeout = timeout;
 
@@ -349,7 +391,7 @@ static void imx_gpt_reset_common(IMXGPTState *s, bool is_soft_reset)
     if (is_soft_reset) {
         /* Clear all CR bits except those that are preserved by soft reset. */
         s->cr &= GPT_CR_EN | GPT_CR_ENMOD | GPT_CR_STOPEN | GPT_CR_DOZEN |
-            GPT_CR_WAITEN | GPT_CR_DBGEN |
+            GPT_CR_WAITEN | GPT_CR_DBGEN | GPT_CR_EN_24M |
             (GPT_CR_CLKSRC_MASK << GPT_CR_CLKSRC_SHIFT);
     } else {
         s->cr = 0;
@@ -403,13 +445,20 @@ static void imx_gpt_write(void *opaque, hwaddr offset, uint64_t value,
     switch (offset >> 2) {
     case 0:
         oldreg = s->cr;
-        s->cr = value & ~0x7c14;
+        if (imx_gpt_is_frr_running(s)) {
+            imx_gpt_update_count(s);
+        }
+        s->cr = value & ~0x7814;
         if (s->cr & GPT_CR_SWR) { /* force reset */
             /* handle the reset */
             imx_gpt_soft_reset(DEVICE(s));
         } else {
             /* set our freq, as the source might have changed */
             ptimer_transaction_begin(s->timer);
+            if (((oldreg ^ s->cr) & GPT_CR_EN) && (s->cr & GPT_CR_EN) &&
+                (s->cr & GPT_CR_ENMOD)) {
+                s->cnt = 0;
+            }
             imx_gpt_set_freq(s);
 
             if ((oldreg ^ s->cr) & GPT_CR_EN) {
@@ -430,7 +479,10 @@ static void imx_gpt_write(void *opaque, hwaddr offset, uint64_t value,
         break;
 
     case 1: /* Prescaler */
-        s->pr = value & 0xfff;
+        if (imx_gpt_is_frr_running(s)) {
+            imx_gpt_update_count(s);
+        }
+        s->pr = value & 0xffff;
         ptimer_transaction_begin(s->timer);
         imx_gpt_set_freq(s);
         ptimer_transaction_commit(s->timer);

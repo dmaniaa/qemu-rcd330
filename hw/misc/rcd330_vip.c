@@ -708,8 +708,14 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
         /* HMI BAP startup & OPS/RVC popup requests (VMF 0x8f:0x24 -> IPCL 0x0C:0x01) */
         if (grp == 0x0c && sub == 0x01 && plen >= 1) {
             if (pl[0] == 0x57) {
-                /* VBAPProxy::OnSetBAPHMIStartUp: HMI is subscribed -> push SC_STATE=0, OPS, temp */
+                /* VBAPProxy::OnSetBAPHMIStartUp: ACK 0x69 stops 200ms BapAckTimer + push SC_STATE=0, OPS, temp */
+                static const uint8_t bap_start_ack[1] = { 0x69 };
+                vip_enqueue_ipcl(s, 0x0c, 0x02, bap_start_ack, sizeof(bap_start_ack));
                 vip_send_bap_startup(s);
+            } else if (pl[0] == 0x72) {
+                /* VBAPProxy::OnSetBAPHMIExit (0xb2310): ACK 0x6b stops 200ms BapAckTimer */
+                static const uint8_t bap_exit_ack[1] = { 0x6b };
+                vip_enqueue_ipcl(s, 0x0c, 0x02, bap_exit_ack, sizeof(bap_exit_ack));
             } else if (plen >= 3 && pl[0] == 0x49 && pl[1] == 0x01) {
                 uint8_t req_mode = pl[2];
                 if (req_mode == 5) {
