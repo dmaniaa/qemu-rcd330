@@ -85,6 +85,11 @@ struct Rcd330VipState {
     bool startup_synced;
     uint8_t ign_state;      /* 0=OFF, 1=CL_S, 2=CL_15 */
     uint8_t pwr_off;        /* 0=ON (RUN/TEMP_ON), 1=OFF (STANDBY/OFF_USER) */
+    uint8_t cl_58;          /* PQ Terminal 58 illumination (0=OFF, 1=ON) */
+    uint8_t cl_58d;         /* MQB Terminal 58d display backlight PWM (0..100) */
+    uint8_t cl_58s;         /* MQB Terminal 58s switch backlight PWM (0..100) */
+    uint8_t light_sensor;   /* PQ ambient light sensor (0..253; 254=hold, 255=fault) */
+    uint16_t batt_dv;       /* 12V battery voltage in 0.1 V (60..160, default 126=12.6V) */
     uint8_t rev_gear;       /* 0=forward, 1=reverse */
     uint16_t speed_kmh;
     uint16_t rpm;
@@ -233,6 +238,21 @@ static uint8_t vip_current_pwr_mode(const Rcd330VipState *s)
     return s->pwr_off ? 7 : 3;
 }
 
+static void vip_send_clamp_state(Rcd330VipState *s)
+{
+    /*
+     * IPCL(0x06, 0x04) -> VMF(0xA2, 0x03) (vipImage.bin 0x2d29c / VBAPProxy 0xb9970:2454):
+     *   [0]=CL_S (0/1), [1]=CL_15 (0/1), [2]=CL_58 (0/1, PQ illumination clamp)
+     * Read by Engineering Testmode VETMSwCarMainPage (0x23cc20) and MQB lockouts.
+     */
+    uint8_t pl[3] = {
+        (uint8_t)(s->ign_state >= 1 ? 1 : 0),
+        (uint8_t)(s->ign_state >= 2 ? 1 : 0),
+        (uint8_t)(s->cl_58 ? 1 : 0),
+    };
+    vip_enqueue_ipcl(s, 0x06, 0x04, pl, sizeof(pl));
+}
+
 static void vip_send_power_state(Rcd330VipState *s)
 {
     /* Enqueue DEV_STS (0x01:0x03) BEFORE MODE_CHG (0x01:0x01) so VPowerProxy reads live CL_S/CL_15 */
@@ -245,6 +265,68 @@ static void vip_send_power_state(Rcd330VipState *s)
     };
     vip_enqueue_ipcl(s, 0x01, 0x03, dev_pl, sizeof(dev_pl));
     vip_enqueue_ipcl(s, 0x01, 0x01, pwr_pl, sizeof(pwr_pl));
+    vip_send_clamp_state(s);
+}
+
+static uint8_t vip_batt_hw_state(uint16_t batt_dv)
+{
+    /* Matches vipImage.bin @0x558b0 voltage state table (0.1 V thresholds):
+     *   0=<6.5V, 1=6.5..6.9V, 2=7.0..18.5V (normal), 3=18.6..19.5V, 4=>19.5V
+     */
+    if (batt_dv < 65) {
+        return 0;
+    }
+    if (batt_dv < 70) {
+        return 1;
+    }
+    if (batt_dv <= 185) {
+        return 2;
+    }
+    if (batt_dv <= 195) {
+        return 3;
+    }
+    return 4;
+}
+
+static void vip_send_battery_voltage(Rcd330VipState *s)
+{
+    /*
+     * IPCL(0x08, 0x02) -> VMF(0x74, 0x01) [0x8b, hw_state, volt_dV_hi, volt_dV_lo]
+     * Matches vipImage.bin 0x11aa6 case 0x13 & VPowerProxy 0x5bab4:2075.
+     * Engineering Testmode VETMSwCarMainPage (0x23cc20) formats volt_dV as "%u.%u V".
+     */
+    uint8_t pl[4] = {
+        0x8b,
+        vip_batt_hw_state(s->batt_dv),
+        (uint8_t)((s->batt_dv >> 8) & 0xff),
+        (uint8_t)(s->batt_dv & 0xff),
+    };
+    vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
+}
+
+static void vip_send_bem_car_info(Rcd330VipState *s)
+{
+    /*
+     * IPCL(0x06, 0x08) -> VMF(0xA2, 0x06) (vipImage.bin 0x2d360 / VBAPProxy 0xb9970:2538):
+     *   [0]=lang_valid (0=keep PSS lang), [1]=lang_code,
+     *   [2]=BEM Stage 1 low-battery warning (<=11.5V -> popup 0x6b "Attention: 12V battery low..."),
+     *   [3]=BEM Stage 2 critical shutdown (<=10.5V -> popup 0x64 "12V battery almost drained..."),
+     *   [4]=0, [5]=trunk_open, [6]=rev_gear,
+     *   [7]=10, [8..17]="V03.70.03\0", [23]=10, [24..33]="V03.05.01\0"
+     * Note: On PQ, VBAPProxy (0xb7130) shows battery popups when CL_15 is OFF (CL_S/ACC)
+     * and auto-dismisses them when CL_15 turns ON; on MQB they show in any ignition state.
+     */
+    uint8_t pl[38];
+    memset(pl, 0, sizeof(pl));
+    pl[2] = (s->batt_dv <= 115) ? 1 : 0;
+    pl[3] = (s->batt_dv <= 105) ? 1 : 0;
+    pl[5] = (s->doors_mask & 16) ? 1 : 0;
+    pl[6] = s->rev_gear ? 1 : 0;
+    pl[7] = 10;
+    memcpy(&pl[8], "V03.70.03", 10);
+    pl[23] = 10;
+    memcpy(&pl[24], "V03.05.01", 10);
+    vip_enqueue_ipcl(s, 0x06, 0x08, pl, sizeof(pl));
 }
 
 static void vip_send_audio_mode(Rcd330VipState *s)
@@ -367,10 +449,14 @@ static void vip_send_popup_ack(Rcd330VipState *s, uint8_t mode, uint8_t rvc_flag
 static void vip_send_car_status(Rcd330VipState *s)
 {
     /*
-     * IPCL(0x06, 0x06) -> VMF(0xA2, 0x05) (VBAPProxy 0xb9970:2468):
-     *   [0]=PQ ETM car info, [1]=ext_temp_raw ((C + 50) * 2; 0x01..0xFE valid),
-     *   [2]=unit (0=C, 1=F), [3]=invalid_flag (0=valid), [4]=MQB ETM,
-     *   [5]=rev_gear, [6]=rhd
+     * IPCL(0x06, 0x06) -> VMF(0xA2, 0x05) (vipImage.bin 0x2d554 / VBAPProxy 0xb9970:2468):
+     *   [0]=PQ light_sensor (0..253; 254=hold, 255=fault),
+     *   [1]=ext_temp_raw ((C + 50) * 2; 0x01..0xFE valid),
+     *   [2]=unit (0=C, 1=F),
+     *   [3]=PQ: temp_invalid (0=valid) | MQB: CL_58d (0..100),
+     *   [4]=PQ: 0                      | MQB: CL_58s (0..100),
+     *   [5]=night_mode (1 when CL_58 / CL_58d active; drives CarPlay/AA/MirrorLink night mode),
+     *   [6]=rhd (0=LHD, 1=RHD)
      */
     int tc = s->ext_temp_c;
     if (tc < -49) {
@@ -379,7 +465,10 @@ static void vip_send_car_status(Rcd330VipState *s)
         tc = 77;
     }
     uint8_t temp_raw = (uint8_t)((tc + 50) * 2);
-    uint8_t pl[7] = { 0, temp_raw, s->temp_unit_f ? 1 : 0, 0, 0, s->rev_gear, s->rhd ? 1 : 0 };
+    uint8_t b3 = (s->platform == 2) ? s->cl_58d : 0;
+    uint8_t b4 = (s->platform == 2) ? s->cl_58s : 0;
+    uint8_t night = (s->platform == 2) ? (s->cl_58d > 0 ? 1 : 0) : (s->cl_58 ? 1 : 0);
+    uint8_t pl[7] = { s->light_sensor, temp_raw, s->temp_unit_f ? 1 : 0, b3, b4, night, s->rhd ? 1 : 0 };
     vip_enqueue_ipcl(s, 0x06, 0x06, pl, sizeof(pl));
 
     if (s->platform == 2) {
@@ -507,8 +596,11 @@ static void vip_send_bap_startup(Rcd330VipState *s)
     static const uint8_t deliver_ok[2]  = { 0x02, 0x00 };
     vip_enqueue_ipcl(s, 0x06, 0x0c, sc_unlocked, sizeof(sc_unlocked));
     vip_enqueue_ipcl(s, 0x06, 0x0c, deliver_ok, sizeof(deliver_ok));
+    vip_send_clamp_state(s);
     vip_send_ops_config(s);
     vip_send_car_status(s);
+    vip_send_bem_car_info(s);
+    vip_send_battery_voltage(s);
 }
 
 static void vip_send_startup_handshake(Rcd330VipState *s)
@@ -698,6 +790,9 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
                 vip_enqueue_ipcl(s, 0x08, 0x02, aux_off, sizeof(aux_off));
             } else if (pl[0] == 0x04 || pl[0] == 0x05) {
                 /* SetBacklightOnOFF(1/0) — consume silently, NEVER reset power state */
+            } else if (pl[0] == 0x13) {
+                /* VPowerProxy::onSendGetBatteryState (0x57548 / vipImage.bin 0x11aa6) */
+                vip_send_battery_voltage(s);
             } else if (pl[0] == 0x19) {
                 /* GetMutePinState: hardware eCall/telematics mute pin (0 = inactive; 1 = eCall!) */
                 static const uint8_t mute_pin_inactive[2] = { 0x90, 0x00 };
@@ -1039,6 +1134,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (sscanf(line, "REV %d", &a) == 1) {
         s->rev_gear = (uint8_t)(a ? 1 : 0);
         vip_send_car_status(s);
+        vip_send_bem_car_info(s);
         if (s->rev_gear) {
             if (vip_is_rvc_coded(s)) {
                 /* mode=4 opens VCameraPopupPage (0xdf / popup 0x0e) directly without analog CVBS lock wait */
@@ -1059,11 +1155,66 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         vip_send_speed_rpm(s);
         vip_notify_host(s, "OK RPM\n");
     } else if (sscanf(line, "FUEL %d", &a) == 1) {
+        /* Accepted for backwards compatibility; IPCL(0x06, 0x04) is [CL_S, CL_15, CL_58], not fuel */
         s->fuel_pct = (uint8_t)a;
-        /* IPCL(0x06, 0x04) -> VMF(0xa2, 0x03) */
-        uint8_t pl[3] = { s->fuel_pct, 0, 0 };
-        vip_enqueue_ipcl(s, 0x06, 0x04, pl, sizeof(pl));
         vip_notify_host(s, "OK FUEL\n");
+    } else if (sscanf(line, "CL58 %d", &a) == 1) {
+        if (a <= 0) {
+            s->cl_58 = 0;
+            s->cl_58d = 0;
+            s->cl_58s = 0;
+        } else if (a == 1) {
+            s->cl_58 = 1;
+            s->cl_58d = 100;
+            s->cl_58s = 100;
+        } else {
+            if (a > 100) a = 100;
+            s->cl_58 = 1;
+            s->cl_58d = (uint8_t)a;
+            s->cl_58s = (uint8_t)a;
+        }
+        vip_send_clamp_state(s);
+        vip_send_car_status(s);
+        vip_notify_host(s, "OK CL58\n");
+    } else if (sscanf(line, "CL58D %d", &a) == 1) {
+        if (a < 0) a = 0;
+        if (a > 100) a = 100;
+        s->cl_58d = (uint8_t)a;
+        s->cl_58 = (s->cl_58d > 0 || s->cl_58s > 0) ? 1 : 0;
+        vip_send_clamp_state(s);
+        vip_send_car_status(s);
+        vip_notify_host(s, "OK CL58D\n");
+    } else if (sscanf(line, "CL58S %d", &a) == 1) {
+        if (a < 0) a = 0;
+        if (a > 100) a = 100;
+        s->cl_58s = (uint8_t)a;
+        s->cl_58 = (s->cl_58d > 0 || s->cl_58s > 0) ? 1 : 0;
+        vip_send_clamp_state(s);
+        vip_send_car_status(s);
+        vip_notify_host(s, "OK CL58S\n");
+    } else if (sscanf(line, "LIGHT %d", &a) == 1) {
+        if (a < 0) a = 0;
+        if (a > 255) a = 255;
+        s->light_sensor = (uint8_t)a;
+        vip_send_car_status(s);
+        vip_notify_host(s, "OK LIGHT\n");
+    } else if (sscanf(line, "BATT %d", &a) == 1) {
+        if (a < 60) a = 60;
+        if (a > 160) a = 160;
+        s->batt_dv = (uint16_t)a;
+        vip_send_battery_voltage(s);
+        uint16_t batt_cv = (uint16_t)(s->batt_dv * 10u);
+        uint8_t pa_batt[6] = {
+            0x04,
+            vip_batt_hw_state(s->batt_dv),
+            (uint8_t)((batt_cv >> 8) & 0xff),
+            (uint8_t)(batt_cv & 0xff),
+            0x00,
+            0x00,
+        };
+        vip_enqueue_ipcl(s, 0x01, 0x03, pa_batt, sizeof(pa_batt));
+        vip_send_bem_car_info(s);
+        vip_notify_host(s, "OK BATT\n");
     } else if (sscanf(line, "TEMP %d", &a) == 1) {
         if (a < -49) a = -49;
         if (a > 77) a = 77;
@@ -1083,6 +1234,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             (uint8_t)((s->doors_mask & 32) ? 1 : 0),
         };
         vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+        vip_send_bem_car_info(s);
         vip_notify_host(s, "OK DOORS\n");
     } else if (sscanf(line, "LIGHTS %d", &a) == 1) {
         s->lights_mask = (uint8_t)a;
@@ -1136,6 +1288,9 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         }
         vip_send_vrm(s);
         vip_send_hw_info(s);
+        vip_send_clamp_state(s);
+        vip_send_car_status(s);
+        vip_send_bem_car_info(s);
         vip_notify_host(s, "OK VRM\n");
     } else if (sscanf(line, "SPEAKERS %d", &a) == 1) {
         s->speakers = (a == 2) ? 2 : 4;
@@ -1400,6 +1555,11 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->startup_synced = false;
     s->ign_state = 2; /* CL_15 ignition on by default */
     s->pwr_off = 0;
+    s->cl_58 = 0;
+    s->cl_58d = 0;
+    s->cl_58s = 0;
+    s->light_sensor = 128;
+    s->batt_dv = 126; /* 12.6 V nominal */
     s->rev_gear = 0;
     s->speed_kmh = 0;
     s->rpm = 0;
