@@ -1401,10 +1401,14 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->ign_state = 2; /* CL_15 ignition on by default */
     s->pwr_off = 0;
     s->rev_gear = 0;
+    s->speed_kmh = 0;
+    s->rpm = 0;
     s->fuel_pct = 75;
     s->ext_temp_c = 21;
     s->temp_unit_f = 0;
     s->rhd = 0;
+    s->doors_mask = 0;
+    s->lights_mask = 0;
     s->vol_level = 10;
     s->muted = 0;
     s->popup_mode = 0;

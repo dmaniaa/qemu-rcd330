@@ -232,19 +232,16 @@ static inline uint32_t imx_gpt_find_limit(uint32_t count, uint32_t reg,
 }
 
 /* Must be called from within ptimer_transaction_begin/commit block */
-static void imx_gpt_compute_next_timeout(IMXGPTState *s, bool event)
+static void imx_gpt_compute_next_timeout_with_count(IMXGPTState *s, bool event,
+                                                    uint32_t count)
 {
     uint32_t timeout = GPT_TIMER_MAX;
-    uint32_t count;
     long long limit;
 
     if (!(s->cr & GPT_CR_EN)) {
         /* if not enabled just return */
         return;
     }
-
-    /* update the count */
-    count = imx_gpt_update_count(s);
 
     if (event) {
         /*
@@ -259,6 +256,9 @@ static void imx_gpt_compute_next_timeout(IMXGPTState *s, bool event)
         } else if (count == GPT_TIMER_MAX) {
             /* We reached GPT_TIMER_MAX so we need to rollover */
             count = s->cnt = s->next_timeout = 0;
+            if (imx_gpt_is_frr_running(s)) {
+                imx_gpt_anchor_frr(s, 0);
+            }
         }
     }
 
@@ -290,30 +290,26 @@ static void imx_gpt_compute_next_timeout(IMXGPTState *s, bool event)
         s->next_int |= GPT_SR_ROV;
     }
 
-    /* the new range to count down from */
-    limit = (long long)timeout - (long long)imx_gpt_update_count(s);
-
-    if (limit < 0) {
-        /*
-         * if we reach here, then QEMU is running too slow and we pass the
-         * timeout limit while computing it. Let's deliver the interrupt
-         * and compute a new limit.
-         */
-        s->sr |= s->next_int;
-
-        imx_gpt_compute_next_timeout(s, event);
-
-        imx_gpt_update_int(s);
-    } else {
-        if (limit == 0 && imx_gpt_is_frr_running(s)) {
-            limit = 1;
-        }
-        /* New timeout value */
-        s->next_timeout = timeout;
-
-        /* reset the limit to the computed range */
-        ptimer_set_limit(s->timer, limit, 1);
+    /* the new range to count down from (using latched count; never negative) */
+    limit = (long long)timeout - (long long)count;
+    if (limit <= 0 && imx_gpt_is_frr_running(s)) {
+        limit = 1;
     }
+
+    /* New timeout value */
+    s->next_timeout = timeout;
+
+    /* reset the limit to the computed range */
+    ptimer_set_limit(s->timer, limit, 1);
+}
+
+/* Must be called from within ptimer_transaction_begin/commit block */
+static void imx_gpt_compute_next_timeout(IMXGPTState *s, bool event)
+{
+    if (!(s->cr & GPT_CR_EN)) {
+        return;
+    }
+    imx_gpt_compute_next_timeout_with_count(s, event, imx_gpt_update_count(s));
 }
 
 static uint64_t imx_gpt_read(void *opaque, hwaddr offset, unsigned size)
@@ -514,20 +510,17 @@ static void imx_gpt_write(void *opaque, hwaddr offset, uint64_t value,
         }
 
         /*
-         * If the guest programmed OCR1 slightly in the past (e.g. due to TCG
-         * latency between reading CNT and writing OCR1), deliver OF1 now
-         * instead of waiting ~23 minutes for a 32-bit wraparound.
+         * Latch CNT once across the past-due check and timeout computation so
+         * non-icount wall-time progression cannot skip OCR1 between calls.
          */
-        if ((s->cr & GPT_CR_EN) && (s->ir & GPT_IR_OF1IE)) {
+        if (s->cr & GPT_CR_EN) {
             uint32_t cur = imx_gpt_update_count(s);
-            if ((int32_t)(s->ocr1 - cur) <= 0) {
+            if ((s->ir & GPT_IR_OF1IE) && ((int32_t)(s->ocr1 - cur) <= 0)) {
                 s->sr |= GPT_SR_OF1;
                 imx_gpt_update_int(s);
             }
+            imx_gpt_compute_next_timeout_with_count(s, false, cur);
         }
-
-        /* compute the new timeout */
-        imx_gpt_compute_next_timeout(s, false);
         ptimer_transaction_commit(s->timer);
 
         break;
