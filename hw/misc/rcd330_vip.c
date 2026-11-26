@@ -104,7 +104,18 @@ struct Rcd330VipState {
     uint8_t handbrake;
     uint8_t vol_level;      /* 0..30 */
     uint8_t muted;          /* 0/1 */
+    uint8_t dsp_bal;        /* 0..18 (center 9) */
+    uint8_t dsp_fad;        /* 0..18 (center 9) */
+    uint8_t dsp_bass;       /* 0..18 (center 9) */
+    uint8_t dsp_mid;        /* 0..18 (center 9) */
+    uint8_t dsp_treb;       /* 0..18 (center 9) */
     uint8_t popup_mode;     /* 0=off, 1=OPS, 3/4=RVC */
+    uint8_t backlight_on;   /* 1=ON (0x08:0x03 [0x04]), 0=OFF (0x08:0x03 [0x05]) */
+    uint8_t aux_connected;  /* 0=unplugged, 1=plugged */
+    uint8_t ecall_mute_pin; /* hardware eCall/telematics mute pin (0=inactive, 1=active) */
+    uint8_t safe_code_locked; /* 0=unlocked, 1=Safe Code locked */
+    uint8_t delivery_mode;  /* 0=normal customer mode, 1=delivery/transport mode */
+    uint32_t odometer_km;   /* 24-bit odometer km (0x06:0x0c [0x03, b2, b1, b0]) */
     uint8_t can_lang_valid; /* 0=keep PSS lang, 1=apply can_lang_code */
     uint8_t can_lang_code;  /* BAP/CAN language code in IPCL(0x06, 0x08)[1] */
 
@@ -126,6 +137,8 @@ struct Rcd330VipState {
     uint8_t coding_len;     /* 7 for PQ, 25 for MQB */
     uint8_t speakers;       /* 2 or 4 */
     uint8_t eng_mode;       /* PQ Adaptation Ch 50: 0 or 1 */
+    uint8_t threshold_high; /* PQ Adaptation Ch 36: default 5 */
+    uint8_t ml_country_code;/* PQ Adaptation Ch 47: MirrorLink country code */
     uint8_t ops_sensors[4]; /* [front, rear, right, left] */
 
     /* Startup qdev overrides applied in vip_realize (headless / coding-file parity) */
@@ -188,6 +201,15 @@ static void vip_notify_host(Rcd330VipState *s, const char *msg)
     if (qemu_chr_fe_backend_connected(&s->chr)) {
         qemu_chr_fe_write_all(&s->chr, (const uint8_t *)msg, strlen(msg));
     }
+}
+
+static void vip_notify_audio(Rcd330VipState *s)
+{
+    g_autofree char *msg = g_strdup_printf(
+        "AUDIO VOL=%u MUTE=%u BAL=%u FAD=%u BASS=%u MID=%u TREB=%u\n",
+        s->vol_level, s->muted, s->dsp_bal, s->dsp_fad,
+        s->dsp_bass, s->dsp_mid, s->dsp_treb);
+    vip_notify_host(s, msg);
 }
 
 static void vip_pulse_srq(Rcd330VipState *s)
@@ -428,18 +450,34 @@ static void vip_send_ops_config(Rcd330VipState *s)
     }
 }
 
+static void vip_send_diag_u8(Rcd330VipState *s, uint8_t action_id, uint8_t val)
+{
+    uint8_t pl[5] = { 0x04, 0x06, 0x00, action_id, val };
+    vip_enqueue_ipcl(s, 0x07, 0x01, pl, sizeof(pl));
+}
+
 static void vip_send_speakers(Rcd330VipState *s)
 {
     /* IPCL(0x07, 0x01) actionId=0x01 (vipImage.bin 0x216da) -> opt/diag 0xe028 -> VDiagProxy+9 */
-    uint8_t pl[5] = { 0x04, 0x06, 0x00, 0x01, s->speakers };
-    vip_enqueue_ipcl(s, 0x07, 0x01, pl, sizeof(pl));
+    vip_send_diag_u8(s, 0x01, s->speakers);
 }
 
 static void vip_send_eng_mode(Rcd330VipState *s)
 {
     /* IPCL(0x07, 0x01) actionId=0x07 (vipImage.bin 0x232ec, PQ Ch 50) -> opt/diag -> VDiagProxy+0xe */
-    uint8_t pl[5] = { 0x04, 0x06, 0x00, 0x07, s->eng_mode ? 1 : 0 };
-    vip_enqueue_ipcl(s, 0x07, 0x01, pl, sizeof(pl));
+    vip_send_diag_u8(s, 0x07, s->eng_mode ? 1 : 0);
+}
+
+static void vip_send_threshold_high(Rcd330VipState *s)
+{
+    /* IPCL(0x07, 0x01) actionId=0x09 (vipImage.bin 0x23320, PQ Ch 36) -> opt/diag */
+    vip_send_diag_u8(s, 0x09, s->threshold_high);
+}
+
+static void vip_send_ml_country_code(Rcd330VipState *s)
+{
+    /* IPCL(0x07, 0x01) actionId=0x0a (vipImage.bin 0x23354, PQ Ch 47) -> opt/diag */
+    vip_send_diag_u8(s, 0x0a, s->ml_country_code);
 }
 
 static void vip_send_coding(Rcd330VipState *s)
@@ -608,17 +646,33 @@ static void vip_send_tuner_status(Rcd330VipState *s)
     vip_send_station_list(s);
 }
 
+static void vip_send_odometer(Rcd330VipState *s)
+{
+    /* IPCL(0x06, 0x0c) -> VMF(0xa2, 0x09) [0x03, b2, b1, b0] (vipImage.bin 0x2d70a) */
+    uint8_t pl[4] = {
+        0x03,
+        (uint8_t)((s->odometer_km >> 16) & 0xff),
+        (uint8_t)((s->odometer_km >> 8) & 0xff),
+        (uint8_t)(s->odometer_km & 0xff),
+    };
+    vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+}
+
 static void vip_send_bap_startup(Rcd330VipState *s)
 {
     /*
      * IPCL(0x06, 0x0c) -> VMF(0xA2, 0x09) (VBAPProxy 0xb9970:2638):
-     *   [0x01, 0x00] = MSG_NET2AP_HMI_SC_STATE = 0 (Anti-theft Safe Code / IMMO unlocked)
-     *   [0x02, 0x00] = MSG_NET2AP_HMI_DELIVER_STATE = 0 (normal customer mode)
+     *   [0x01, sc_state] = MSG_NET2AP_HMI_SC_STATE (0=unlocked, 1=Safe Code locked)
+     *   [0x02, deliver]  = MSG_NET2AP_HMI_DELIVER_STATE (0=customer, 1=delivery)
      */
     static const uint8_t sc_unlocked[2] = { 0x01, 0x00 };
+    static const uint8_t sc_locked[2]   = { 0x01, 0x01 };
     static const uint8_t deliver_ok[2]  = { 0x02, 0x00 };
-    vip_enqueue_ipcl(s, 0x06, 0x0c, sc_unlocked, sizeof(sc_unlocked));
-    vip_enqueue_ipcl(s, 0x06, 0x0c, deliver_ok, sizeof(deliver_ok));
+    static const uint8_t deliver_on[2]  = { 0x02, 0x01 };
+    vip_enqueue_ipcl(s, 0x06, 0x0c,
+                     s->safe_code_locked ? sc_locked : sc_unlocked, 2);
+    vip_enqueue_ipcl(s, 0x06, 0x0c,
+                     s->delivery_mode ? deliver_on : deliver_ok, 2);
     vip_send_clamp_state(s);
     vip_send_ops_config(s);
     vip_send_car_status(s);
@@ -666,8 +720,18 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
                 s->startup_synced = true;
             }
         }
+        /* VPowerProxy power/USB/display subcommands (VMF 0x8F:0x2E -> IPCL 0x01:0x0C) */
+        if (grp == 0x01 && sub == 0x0c && plen >= 1) {
+            uint8_t val = (plen >= 2) ? pl[1] : 0;
+            g_autofree char *pwr_msg = g_strdup_printf(
+                "%s cmd=0x%02x val=%u\n",
+                (pl[0] == 0x02 || pl[0] == 0x03) ? "USB_PWR" : "DISP_PWR",
+                pl[0], (unsigned)val);
+            vip_notify_host(s, pwr_msg);
+        }
         /* audio_proc VIP DSP commands (VMF 0x8f:0x1f -> IPCL 0x03:0x00, replies on 0x03:0x02) */
         if (grp == 0x03 && sub == 0x00 && plen >= 1) {
+            uint8_t p2 = (plen >= 3) ? pl[2] : 0;
             switch (pl[0]) {
             case 0x18: /* DSP EEPROM/PSS read -> default audio init */
                 if (plen >= 3) {
@@ -692,12 +756,57 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
                     s->muted = pl[2] ? 1 : 0;
                     uint8_t r[5] = { 0x41, pl[1], pl[2], 0x00, 0x00 };
                     vip_enqueue_ipcl(s, 0x03, 0x02, r, sizeof(r));
+                    vip_notify_audio(s);
                 }
                 break;
             case 0x02: /* DSP volume ACK */
                 if (plen >= 3) {
                     s->vol_level = pl[2];
                     uint8_t r[4] = { 0x42, pl[1], pl[2], 0x00 };
+                    vip_enqueue_ipcl(s, 0x03, 0x02, r, sizeof(r));
+                    vip_notify_audio(s);
+                }
+                break;
+            case 0x07: /* DSP balance */
+            case 0x08: /* DSP fader */
+            case 0x09: /* DSP GEQ preset (+ bass/mid/treb) */
+            case 0x0a: /* DSP bass */
+            case 0x0b: /* DSP mid */
+            case 0x0c: /* DSP treble */
+                if (plen >= 2) {
+                    if (pl[0] == 0x07 && plen >= 3) {
+                        s->dsp_bal = p2;
+                    } else if (pl[0] == 0x08 && plen >= 3) {
+                        s->dsp_fad = p2;
+                    } else if (pl[0] == 0x09 && plen >= 6) {
+                        s->dsp_bass = pl[3];
+                        s->dsp_mid = pl[4];
+                        s->dsp_treb = pl[5];
+                    } else if (pl[0] == 0x0a && plen >= 3) {
+                        s->dsp_bass = p2;
+                    } else if (pl[0] == 0x0b && plen >= 3) {
+                        s->dsp_mid = p2;
+                    } else if (pl[0] == 0x0c && plen >= 3) {
+                        s->dsp_treb = p2;
+                    }
+                    uint8_t r[4] = { (uint8_t)(pl[0] | 0x40), pl[1], p2, 0x00 };
+                    vip_enqueue_ipcl(s, 0x03, 0x02, r, sizeof(r));
+                    vip_notify_audio(s);
+                }
+                break;
+            case 0x03: /* DSP phone_volume */
+            case 0x04: /* DSP aux_lvl */
+            case 0x05: /* DSP bta_lvl */
+            case 0x06: /* DSP ipod_lvl */
+            case 0x0d: /* DSP mic_mute */
+            case 0x0e: /* DSP mic_db */
+            case 0x0f: /* DSP mic_lvl_det */
+            case 0x10: /* DSP mic_test */
+            case 0x11: /* DSP db_offset */
+            case 0x12: /* DSP loudness */
+            case 0x13: /* DSP sys_tone */
+                if (plen >= 2) {
+                    uint8_t r[4] = { (uint8_t)(pl[0] | 0x40), pl[1], p2, 0x00 };
                     vip_enqueue_ipcl(s, 0x03, 0x02, r, sizeof(r));
                 }
                 break;
@@ -794,6 +903,10 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
                 vip_enqueue_ipcl(s, 0x07, 0x01, r, sizeof(r));
             } else if (pl[3] == 0x07) {
                 vip_send_eng_mode(s);
+            } else if (pl[3] == 0x09) {
+                vip_send_threshold_high(s);
+            } else if (pl[3] == 0x0a) {
+                vip_send_ml_country_code(s);
             }
         }
         /* AP-HMI -> VIP-HMI subcommands (VMF 0x8f:0x27 -> IPCL 0x08:0x03) */
@@ -809,19 +922,30 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
                 vip_send_audio_mode(s);
             } else if (pl[0] == 0x03) {
                 /* GetAuxModeFromVIP */
-                static const uint8_t aux_off[2] = { 0x82, 0x00 };
-                vip_enqueue_ipcl(s, 0x08, 0x02, aux_off, sizeof(aux_off));
+                uint8_t aux_state[2] = {
+                    0x82, (uint8_t)(s->aux_connected ? 1 : 0)
+                };
+                vip_enqueue_ipcl(s, 0x08, 0x02, aux_state, sizeof(aux_state));
             } else if (pl[0] == 0x04 || pl[0] == 0x05) {
-                /* SetBacklightOnOFF(1/0) — consume silently, NEVER reset power state */
+                /* SetBacklightOnOFF(1/0) — notify host, NEVER reset power state */
+                s->backlight_on = (pl[0] == 0x04) ? 1 : 0;
+                vip_notify_host(s, s->backlight_on ? "BACKLIGHT 1\n" : "BACKLIGHT 0\n");
             } else if (pl[0] == 0x13) {
                 /* VPowerProxy::onSendGetBatteryState (0x57548 / vipImage.bin 0x11aa6) */
                 vip_send_battery_voltage(s);
             } else if (pl[0] == 0x19) {
                 /* GetMutePinState: hardware eCall/telematics mute pin (0 = inactive; 1 = eCall!) */
                 static const uint8_t mute_pin_inactive[2] = { 0x90, 0x00 };
-                vip_enqueue_ipcl(s, 0x08, 0x02, mute_pin_inactive,
-                                 sizeof(mute_pin_inactive));
+                static const uint8_t mute_pin_active[2]   = { 0x90, 0x01 };
+                vip_enqueue_ipcl(s, 0x08, 0x02,
+                                 s->ecall_mute_pin ? mute_pin_active : mute_pin_inactive,
+                                 2);
             }
+        }
+        /* sysupdate reboot request (VMF 0x8f:0x19 -> IPCL 0x0B:0x02) */
+        if (grp == 0x0b && sub == 0x02 && plen >= 1 && pl[0] == 0x01) {
+            vip_notify_host(s, "REBOOT SYSUPDATE\n");
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
         }
         /* HMI BAP startup & OPS/RVC popup requests (VMF 0x8f:0x24 -> IPCL 0x0C:0x01) */
         if (grp == 0x0c && sub == 0x01 && plen >= 1) {
@@ -1120,13 +1244,66 @@ static void vip_set_part_num(Rcd330VipState *s, const char *part)
     s->part_num[11] = '\0';
 }
 
-static bool vip_apply_coding_hex(Rcd330VipState *s, const char *hex)
+static bool vip_validate_pq_coding(const uint8_t b[7])
 {
-    uint8_t tmp[25];
-    int n = vip_parse_hex_bytes(hex, tmp, sizeof(tmp));
-    if (n != 7 && n != 25) {
+    /* Exact PQ Long Coding validation rules from vipImage.bin FUN_ram_0001f48a */
+    uint16_t sum = 0;
+    for (int i = 0; i < 7; i++) {
+        sum += b[i];
+    }
+    if (sum == 0 || (b[0] & 0xe0) != 0) {
         return false;
     }
+    if (b[1] == 0x02) {
+        if (b[2] != 0x00 || b[4] > 0x01) {
+            return false;
+        }
+    } else if (b[1] == 0x00) {
+        if (b[2] == 0x02) {
+            if (b[4] > 0x02) {
+                return false;
+            }
+        } else if (b[2] == 0x04) {
+            if (b[4] > 0x04) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if ((b[3] & 0x9d) != 0 || b[5] != 0x00 || b[6] >= 0x40) {
+        return false;
+    }
+    return true;
+}
+
+static int vip_parse_coding_hex(const char *hex, uint8_t out[25])
+{
+    int nibs = 0;
+    for (const char *p = hex; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == ':') {
+            continue;
+        }
+        if (g_ascii_xdigit_value(*p) < 0) {
+            return -1;
+        }
+        nibs++;
+    }
+    if ((nibs & 1) != 0) {
+        return -1;
+    }
+    int byte_len = nibs / 2;
+    if (byte_len != 7 && byte_len != 25) {
+        return -1;
+    }
+    int n = vip_parse_hex_bytes(hex, out, 25);
+    return (n == byte_len) ? n : -1;
+}
+
+static void vip_commit_coding_bytes(Rcd330VipState *s, const uint8_t *tmp, int n)
+{
     memset(s->coding, 0, sizeof(s->coding));
     memcpy(s->coding, tmp, n);
     s->coding_len = (uint8_t)n;
@@ -1136,6 +1313,16 @@ static bool vip_apply_coding_hex(Rcd330VipState *s, const char *hex)
             s->speakers = s->coding[2];
         }
     }
+}
+
+static bool vip_apply_coding_hex(Rcd330VipState *s, const char *hex)
+{
+    uint8_t tmp[25];
+    int n = vip_parse_coding_hex(hex, tmp);
+    if (n < 0) {
+        return false;
+    }
+    vip_commit_coding_bytes(s, tmp, n);
     return true;
 }
 
@@ -1401,14 +1588,79 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (!strncmp(line, "CODING ", 7) || !strncmp(line, "CODING_SYNC ", 12)) {
         bool live = (line[6] == ' ');
         const char *hex = live ? (line + 7) : (line + 12);
-        if (vip_apply_coding_hex(s, hex)) {
+        uint8_t tmp[25];
+        int n = vip_parse_coding_hex(hex, tmp);
+        if (n < 0) {
+            vip_notify_host(s, "ERR CODING\n");
+        } else if (live && s->platform == 1 && n == 7 &&
+                   !vip_validate_pq_coding(tmp)) {
+            vip_notify_host(s, "ERR CODING_INVALID\n");
+        } else {
+            vip_commit_coding_bytes(s, tmp, n);
             if (live) {
                 vip_send_coding(s);
             }
             vip_notify_host(s, live ? "OK CODING\n" : "OK CODING_SYNC\n");
-        } else {
-            vip_notify_host(s, "ERR CODING\n");
         }
+    } else if (sscanf(line, "AUX %d", &a) == 1) {
+        s->aux_connected = a ? 1 : 0;
+        uint8_t pl[2] = { 0x82, s->aux_connected };
+        vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
+        vip_notify_host(s, "OK AUX\n");
+    } else if (sscanf(line, "ECALL %d", &a) == 1) {
+        s->ecall_mute_pin = a ? 1 : 0;
+        uint8_t pl[2] = { 0x90, s->ecall_mute_pin };
+        vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
+        vip_notify_host(s, "OK ECALL\n");
+    } else if (sscanf(line, "SAFECODE %d", &a) == 1) {
+        s->safe_code_locked = a ? 1 : 0;
+        uint8_t pl[2] = { 0x01, s->safe_code_locked };
+        vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+        vip_notify_host(s, "OK SAFECODE\n");
+    } else if (sscanf(line, "DELIVERY %d", &a) == 1) {
+        s->delivery_mode = a ? 1 : 0;
+        uint8_t pl[2] = { 0x02, s->delivery_mode };
+        vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+        vip_notify_host(s, "OK DELIVERY\n");
+    } else if (sscanf(line, "ODO %d", &a) == 1) {
+        if (a < 0) {
+            a = 0;
+        }
+        if (a > 0xffffff) {
+            a = 0xffffff;
+        }
+        s->odometer_km = (uint32_t)a;
+        vip_send_odometer(s);
+        vip_notify_host(s, "OK ODO\n");
+    } else if (sscanf(line, "MFA %d %d %d %d", &a, &b, &c, &d) == 4) {
+        int spd = (a < 0) ? 0 : (a > 600 ? 600 : a);
+        int cons = (b < 0) ? 0 : (b > 999 ? 999 : b);
+        int range_km = (c < 0) ? 0 : (c > 9999 ? 9999 : c);
+        int trip_km = (d < 0) ? 0 : (d > 1000000 ? 1000000 : d);
+        uint16_t spd10 = (uint16_t)(spd * 10);
+        uint16_t cons10 = (uint16_t)(cons * 10);
+        uint32_t trip10 = (uint32_t)trip_km * 10u;
+        uint32_t mins = (spd > 0) ? (uint32_t)(((uint64_t)trip_km * 60u) / (uint32_t)spd) : 0u;
+        uint8_t range_pl[7] = {
+            0x53,
+            (uint8_t)((range_km >> 8) & 0xff), (uint8_t)(range_km & 0xff),
+            0xff, 0xff, 0x00, 0x00,
+        };
+        uint8_t mfa_pl[19] = {
+            0x56,
+            (uint8_t)((cons10 >> 8) & 0xff), (uint8_t)(cons10 & 0xff),
+            0x00, 0x00,
+            0x00, 0x00,
+            (uint8_t)((trip10 >> 24) & 0xff), (uint8_t)((trip10 >> 16) & 0xff),
+            (uint8_t)((trip10 >> 8) & 0xff),  (uint8_t)(trip10 & 0xff),
+            (uint8_t)((mins >> 24) & 0xff),   (uint8_t)((mins >> 16) & 0xff),
+            (uint8_t)((mins >> 8) & 0xff),    (uint8_t)(mins & 0xff),
+            (uint8_t)((spd10 >> 8) & 0xff),   (uint8_t)(spd10 & 0xff),
+            0x00, 0x00,
+        };
+        vip_enqueue_ipcl(s, 0x0c, 0x02, range_pl, sizeof(range_pl));
+        vip_enqueue_ipcl(s, 0x0c, 0x02, mfa_pl, sizeof(mfa_pl));
+        vip_notify_host(s, "OK MFA\n");
     } else if (sscanf(line, "CLIMATE %d %d %d %d", &a, &b, &c, &d) == 4) {
         uint8_t pl[5] = { 0x01, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
         vip_enqueue_ipcl(s, 0x0c, 0x04, pl, sizeof(pl));
@@ -1684,6 +1936,8 @@ static void vip_realize(SSIPeripheral *dev, Error **errp)
     s->coding_len = sizeof(default_pq_coding);
     s->speakers = 4;
     s->eng_mode = 0;
+    s->threshold_high = 5;  /* PQ Adaptation Ch 36 (DAT_ram_fee00017) */
+    s->ml_country_code = 0; /* PQ Adaptation Ch 47 (DAT_ram_fee00018) */
     s->ops_sensors[0] = 4;
     s->ops_sensors[1] = 4;
     s->ops_sensors[2] = 0;
@@ -1746,7 +2000,18 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->handbrake = 0;
     s->vol_level = 10;
     s->muted = 0;
+    s->dsp_bal = 9;
+    s->dsp_fad = 9;
+    s->dsp_bass = 9;
+    s->dsp_mid = 9;
+    s->dsp_treb = 9;
     s->popup_mode = 0;
+    s->backlight_on = 1;
+    s->aux_connected = 0;
+    s->ecall_mute_pin = 0;
+    s->safe_code_locked = 0;
+    s->delivery_mode = 0;
+    s->odometer_km = 0;
     s->can_lang_valid = 0;
     s->can_lang_code = 0;
     s->audio_pri = 0x01;
