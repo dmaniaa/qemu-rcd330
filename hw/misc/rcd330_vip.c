@@ -648,12 +648,18 @@ static bool vip_tuner_preset_valid(uint16_t freq, bool is_am)
         : (freq >= VIP_FM_MIN_FREQ && freq <= 0x2a30u);
 }
 
-static void vip_tuner_stop_op(Rcd330VipState *s)
+static uint8_t vip_tuner_stop_op(Rcd330VipState *s, uint16_t *saved_freq)
 {
+    uint8_t prev_op = s->tuner_op;
+    if (saved_freq) {
+        *saved_freq = s->tuner_saved_freq;
+    }
     if (s->tuner_timer) {
         timer_del(s->tuner_timer);
     }
     s->tuner_op = VIP_TUNER_OP_NONE;
+    s->tuner_saved_freq = 0;
+    return prev_op;
 }
 
 static void vip_tuner_reset_presets(Rcd330VipState *s, bool reset_fm, bool reset_am)
@@ -920,6 +926,7 @@ static void vip_tuner_timer_cb(void *opaque)
         s->active_preset = 0;
         vip_update_rds_from_freq(s);
         s->tuner_op = VIP_TUNER_OP_NONE;
+        s->tuner_saved_freq = 0;
         s->tuner_state = VIP_TUNER_ST_TUNED;
         vip_send_tuner_status_only(s);
         break;
@@ -950,6 +957,7 @@ static void vip_tuner_timer_cb(void *opaque)
         bool am = vip_tuner_is_am(s);
         vip_tuner_autostore_fill(s, am);
         s->tuner_op = VIP_TUNER_OP_NONE;
+        s->tuner_saved_freq = 0;
         s->tuner_state = VIP_TUNER_ST_TUNED;
         vip_send_station_list_band(s, am);
         vip_send_presets(s);
@@ -961,6 +969,7 @@ static void vip_tuner_timer_cb(void *opaque)
         vip_tuner_autostore_fill(s, false);
         vip_tuner_autostore_fill(s, true);
         s->tuner_op = VIP_TUNER_OP_NONE;
+        s->tuner_saved_freq = 0;
         s->tuner_state = VIP_TUNER_ST_TUNED;
         vip_send_station_list_band(s, am);
         vip_send_presets(s);
@@ -1002,13 +1011,23 @@ static void vip_tuner_switch_band(Rcd330VipState *s, uint8_t new_band)
     vip_send_tuner_status(s);
 }
 
+static void vip_tuner_apply_cancel_or_stop(Rcd330VipState *s, bool restore,
+                                           uint16_t saved_freq)
+{
+    if (restore && saved_freq >= 500) {
+        s->fm_freq = saved_freq;
+        vip_update_rds_from_freq(s);
+    }
+    s->tuner_state = VIP_TUNER_ST_TUNED;
+}
+
 static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t plen)
 {
     if (plen < 1) {
         return;
     }
     if (plen >= 3 && pl[0] == 0x65) {
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         uint16_t fq = ((uint16_t)pl[1] << 8) | pl[2];
         if (fq < 500) {
             fq = ((uint16_t)pl[2] << 8) | pl[1];
@@ -1030,7 +1049,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
     } else if (plen >= 3 && pl[0] == 0x37) {
         if (pl[2] == 0x02 && (pl[1] == 0x00 || pl[1] == 0x01)) {
             /* 0xad5d4 / 0xad680: SeekUp / SeekDown */
-            vip_tuner_stop_op(s);
+            vip_tuner_stop_op(s, NULL);
             s->tuner_saved_freq = s->fm_freq;
             s->active_preset = 0;
             s->tuner_op = VIP_TUNER_OP_SEEK;
@@ -1039,18 +1058,17 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
             vip_send_tuner_status_only(s);
             timer_mod(s->tuner_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 40000000ULL);
-        } else if (pl[1] == 0x02 || pl[1] == 0x03) {
+        } else if (pl[2] == 0x00 && (pl[1] == 0x02 || pl[1] == 0x03)) {
             /* 0xad738 / 0xad7e8: SeekStop (02) / SeekCancel (03) */
-            vip_tuner_stop_op(s);
-            if (pl[1] == 0x03 && s->tuner_saved_freq >= 500) {
-                s->fm_freq = s->tuner_saved_freq;
-                vip_update_rds_from_freq(s);
-            }
-            s->tuner_state = VIP_TUNER_ST_TUNED;
+            uint16_t saved = 0;
+            uint8_t prev_op = vip_tuner_stop_op(s, &saved);
+            bool active = (prev_op == VIP_TUNER_OP_SEEK ||
+                           prev_op == VIP_TUNER_OP_REPEAT_SEEK);
+            vip_tuner_apply_cancel_or_stop(s, pl[1] == 0x03 && active, saved);
             vip_send_tuner_status_only(s);
-        } else {
+        } else if (pl[2] == 0x01) {
             /* 0xad560: [0x37, is_down | ((steps & 0xff) << 1), 0x01] */
-            vip_tuner_stop_op(s);
+            vip_tuner_stop_op(s, NULL);
             bool is_down = (pl[1] & 1) != 0;
             int steps = pl[1] >> 1;
             vip_tuner_step_freq(s, is_down, steps);
@@ -1059,7 +1077,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         }
     } else if (plen >= 2 && pl[0] == 0x38) {
         /* 0xad400 / 0xad4ac: ManualRepeatSeekUp (0) / Down (1) */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         s->tuner_saved_freq = s->fm_freq;
         s->tuner_op = VIP_TUNER_OP_REPEAT_SEEK;
         s->tuner_op_down = (pl[1] & 1) != 0;
@@ -1070,13 +1088,13 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 120000000ULL);
     } else if (plen >= 2 && pl[0] == 0x30) {
         /* 0xaf164: band switch */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         vip_tuner_switch_band(s, pl[1]);
     } else if (pl[0] == 0x31) {
         vip_send_station_list(s);
     } else if (plen >= 2 && pl[0] == 0x33) {
         /* 0xad88c: band-type / list switch */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         if (pl[1] == 0x02) {
             vip_tuner_switch_band(s, vip_tuner_is_am(s) ? 0 : 3);
         } else {
@@ -1085,7 +1103,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         }
     } else if (plen >= 2 && pl[0] == 0x34) {
         /* 0xad8f4 / vip 0x36080: sub-band (0x0a..0x0f -> bands 0..5) */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         uint8_t nb = s->tuner_band;
         if (pl[1] >= 0x0a && pl[1] <= 0x0f) {
             nb = (uint8_t)(pl[1] - 0x0a);
@@ -1097,11 +1115,11 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         vip_tuner_switch_band(s, nb);
     } else if (plen >= 2 && pl[0] == 0x35) {
         /* 0xad9b0: store preset (1..15) */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         vip_tuner_store_preset(s, pl[1]);
     } else if (plen >= 2 && pl[0] == 0x36) {
         /* 0xada68: recall preset (1..15) */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         bool am = vip_tuner_is_am(s);
         uint8_t raw = pl[1] & 0x7fu;
         uint8_t bank = s->tuner_band;
@@ -1124,7 +1142,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         vip_send_tuner_status_only(s);
     } else if (pl[0] == 0x3a) {
         /* 0xaedb0: StationlistBack */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         s->tuner_state = VIP_TUNER_ST_TUNED;
         vip_send_tuner_status_only(s);
     } else if (pl[0] == 0x3b) {
@@ -1154,13 +1172,11 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         vip_send_tuner_status_only(s);
     } else if (plen >= 2 && pl[0] == 0x3e) {
         /* 0xadd30 / 0xadd84: AutoStore (00) / AutoStoreCancel (02) */
-        vip_tuner_stop_op(s);
+        uint16_t saved = 0;
+        uint8_t prev_op = vip_tuner_stop_op(s, &saved);
         if (pl[1] == 0x02) {
-            if (s->tuner_saved_freq >= 500) {
-                s->fm_freq = s->tuner_saved_freq;
-                vip_update_rds_from_freq(s);
-            }
-            s->tuner_state = VIP_TUNER_ST_TUNED;
+            vip_tuner_apply_cancel_or_stop(
+                s, prev_op == VIP_TUNER_OP_AUTOSTORE, saved);
             vip_send_station_list(s);
             vip_send_tuner_status_only(s);
         } else {
@@ -1172,13 +1188,11 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         }
     } else if (plen >= 2 && pl[0] == 0x3f) {
         /* 0xade30 / 0xade7c: InitAutoStore (00) / InitAutoStoreCancel (02) */
-        vip_tuner_stop_op(s);
+        uint16_t saved = 0;
+        uint8_t prev_op = vip_tuner_stop_op(s, &saved);
         if (pl[1] == 0x02) {
-            if (s->tuner_saved_freq >= 500) {
-                s->fm_freq = s->tuner_saved_freq;
-                vip_update_rds_from_freq(s);
-            }
-            s->tuner_state = VIP_TUNER_ST_TUNED;
+            vip_tuner_apply_cancel_or_stop(
+                s, prev_op == VIP_TUNER_OP_INIT_AUTOSTORE, saved);
             vip_send_tuner_status_only(s);
         } else {
             s->tuner_saved_freq = s->fm_freq;
@@ -1192,7 +1206,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
     } else if (plen >= 2 && pl[0] == 0x40) {
         /* 0xadb2c / 0xadbd0 / 0xadc80: Scan (00/01), ScanStop (04), ScanCancel (06) */
         if (pl[1] == 0x00 || pl[1] == 0x01) {
-            vip_tuner_stop_op(s);
+            vip_tuner_stop_op(s, NULL);
             s->tuner_saved_freq = s->fm_freq;
             s->active_preset = 0;
             s->tuner_op = VIP_TUNER_OP_SCAN_SEEK;
@@ -1202,12 +1216,11 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
             timer_mod(s->tuner_timer,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 40000000ULL);
         } else if (pl[1] == 0x04 || pl[1] == 0x06) {
-            vip_tuner_stop_op(s);
-            if (pl[1] == 0x06 && s->tuner_saved_freq >= 500) {
-                s->fm_freq = s->tuner_saved_freq;
-                vip_update_rds_from_freq(s);
-            }
-            s->tuner_state = VIP_TUNER_ST_TUNED;
+            uint16_t saved = 0;
+            uint8_t prev_op = vip_tuner_stop_op(s, &saved);
+            bool active = (prev_op == VIP_TUNER_OP_SCAN_SEEK ||
+                           prev_op == VIP_TUNER_OP_SCAN_DWELL);
+            vip_tuner_apply_cancel_or_stop(s, pl[1] == 0x06 && active, saved);
             vip_send_tuner_status_only(s);
         }
     } else if (plen >= 2 && pl[0] == 0x47) {
@@ -1218,7 +1231,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         s->seek_mode = pl[1];
     } else if (pl[0] == 0x49) {
         /* 0xae094: DeletePresetAll for current FM/AM band */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         bool am = vip_tuner_is_am(s);
         vip_tuner_reset_presets(s, !am, am);
         s->active_preset = 0;
@@ -1227,7 +1240,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         vip_send_tuner_status_only(s);
     } else if (plen >= 2 && pl[0] == 0x4a) {
         /* 0xadff0: DeletePreset(i) */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         uint8_t bank = 0, slot = 0;
         bool am = vip_tuner_is_am(s);
         if (vip_tuner_slot_loc(am, pl[1], &bank, &slot)) {
@@ -1241,7 +1254,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         vip_send_tuner_status_only(s);
     } else if (plen >= 2 && pl[0] == 0x4b) {
         /* 0xaec08 / 0xaecb0: StationOrPresetNext (00) / Previous (01) */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         bool down = (pl[1] & 1) != 0;
         bool am = vip_tuner_is_am(s);
         uint8_t base = am ? 3 : 0;
@@ -1278,7 +1291,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         vip_send_tuner_status_only(s);
     } else if (plen >= 2 && pl[0] == 0x4c) {
         /* vip 0x33d78: tune 1-based station list index */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         bool am = vip_tuner_is_am(s);
         const VipFmPreset *src = am ? vip_am_presets : vip_fm_presets;
         uint8_t idx = pl[1] ? (uint8_t)(pl[1] - 1) : 0;
@@ -1291,7 +1304,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         vip_send_tuner_status_only(s);
     } else if (plen >= 3 && pl[0] == 0x4d) {
         /* 0xaee44: StationlistStorePreset(band/idx, slot) */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         vip_tuner_store_preset(s, pl[2]);
     } else if (pl[0] == 0x4e) {
         /* 0xae1f0: seek mode query -> 0x43 */
@@ -1311,7 +1324,7 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         vip_enqueue_ipcl(s, 0x05, 0x00, limits, sizeof(limits));
     } else if (pl[0] == 0x50) {
         /* 0xaf070 / vip 0x37db2: FactoryReset */
-        vip_tuner_stop_op(s);
+        vip_tuner_stop_op(s, NULL);
         vip_tuner_reset_presets(s, true, true);
         s->seek_mode = 0;
         s->sort_mode = 0;
@@ -2350,7 +2363,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         char ps_buf[32] = {0};
         int n = sscanf(line + 6, "%d %31[^\r\n]", &a, ps_buf);
         if (n >= 1 && a >= 500) {
-            vip_tuner_stop_op(s);
+            vip_tuner_stop_op(s, NULL);
             s->fm_freq = (uint16_t)a;
             s->tuner_band = (a < 2000) ? 3 : 0;
             s->active_preset = 0;
@@ -2688,7 +2701,7 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->audio_sub_page = 0x00;
 
     s->fm_freq = 9580;
-    s->tuner_saved_freq = 9580;
+    s->tuner_saved_freq = 0;
     s->tuner_band = 0;
     s->tuner_state = VIP_TUNER_ST_IDLE;
     s->tuner_op = VIP_TUNER_OP_NONE;
