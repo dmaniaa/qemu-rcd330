@@ -49,6 +49,7 @@ struct Rcd330VipState {
     qemu_irq srq_irq;
     qemu_irq knob_a_irq;
     qemu_irq knob_b_irq;
+    qemu_irq rev_gpio_irq;
     bool knob_a_level;
     bool srq_low;
     int knob_pending_steps;
@@ -1413,6 +1414,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         vip_notify_host(s, "OK IGN\n");
     } else if (sscanf(line, "REV %d", &a) == 1) {
         s->rev_gear = (uint8_t)(a ? 1 : 0);
+        qemu_set_irq(s->rev_gpio_irq, s->rev_gear ? 0 : 1);
         vip_send_car_status(s);
         vip_send_bem_car_info(s);
         if (s->rev_gear) {
@@ -1856,6 +1858,7 @@ static uint64_t vip_mmio_read(void *opaque, hwaddr offset, unsigned size)
         uint32_t st = 0;
         if (s->q_count > 0) st |= 1u;
         if (s->key_count > 0) st |= 2u;
+        if (!s->rev_gear) st |= 4u;
         return st;
     }
     if (offset == 0x20) {
@@ -1918,6 +1921,7 @@ static void vip_realize(SSIPeripheral *dev, Error **errp)
     qdev_init_gpio_out_named(DEVICE(dev), &s->srq_irq, "srq", 1);
     qdev_init_gpio_out_named(DEVICE(dev), &s->knob_a_irq, "knob-a", 1);
     qdev_init_gpio_out_named(DEVICE(dev), &s->knob_b_irq, "knob-b", 1);
+    qdev_init_gpio_out_named(DEVICE(dev), &s->rev_gpio_irq, "rev-gpio", 1);
     s->srq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vip_srq_timer_cb, s);
     s->knob_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vip_knob_timer_cb, s);
     s->pwr_hold_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
@@ -2042,6 +2046,8 @@ static void vip_reset_exit(Object *obj, ResetType type)
     qemu_set_irq(s->knob_a_irq, 0);
     qemu_set_irq(s->knob_b_irq, 0);
     qemu_irq_raise(s->srq_irq);
+    /* gpio44 (REV) is active-low: HIGH (1) = forward/idle, LOW (0) = reverse */
+    qemu_irq_raise(s->rev_gpio_irq);
 }
 
 static const Property vip_properties[] = {
