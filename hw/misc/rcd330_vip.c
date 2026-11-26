@@ -78,8 +78,9 @@ struct Rcd330VipState {
     int q_count;
 
     /* Control socket line buffer */
-    char cmd_buf[512];
+    char cmd_buf[4096];
     int cmd_len;
+    bool cmd_overflow;
 
     /* Simulated vehicle & power state */
     bool startup_synced;
@@ -99,6 +100,7 @@ struct Rcd330VipState {
     uint8_t rhd;            /* 0=LHD, 1=RHD */
     uint8_t doors_mask;
     uint8_t lights_mask;
+    uint8_t handbrake;
     uint8_t vol_level;      /* 0..30 */
     uint8_t muted;          /* 0/1 */
     uint8_t popup_mode;     /* 0=off, 1=OPS, 3/4=RVC */
@@ -124,6 +126,16 @@ struct Rcd330VipState {
     uint8_t speakers;       /* 2 or 4 */
     uint8_t eng_mode;       /* PQ Adaptation Ch 50: 0 or 1 */
     uint8_t ops_sensors[4]; /* [front, rear, right, left] */
+
+    /* Startup qdev overrides applied in vip_realize (headless / coding-file parity) */
+    uint8_t prop_platform;
+    uint8_t prop_brand;
+    uint8_t prop_vehicle;
+    uint8_t prop_can_speed;
+    uint8_t prop_speakers;
+    uint8_t prop_eng_mode;
+    char *prop_part_num;
+    char *prop_coding_hex;
 
     /* Non-volatile VIP warm RAM for opt/pss type-3 blocks 0..8 (326 bytes used) */
     uint8_t pss_warm_ram[512];
@@ -1090,6 +1102,39 @@ static int vip_parse_hex_bytes(const char *hex, uint8_t *out, int max_len)
     return count;
 }
 
+static void vip_set_part_num(Rcd330VipState *s, const char *part)
+{
+    if (!part || !part[0]) {
+        return;
+    }
+    memset(s->part_num, ' ', 11);
+    size_t plen = strlen(part);
+    if (plen > 11) {
+        plen = 11;
+    }
+    memcpy(s->part_num, part, plen);
+    s->part_num[11] = '\0';
+}
+
+static bool vip_apply_coding_hex(Rcd330VipState *s, const char *hex)
+{
+    uint8_t tmp[25];
+    int n = vip_parse_hex_bytes(hex, tmp, sizeof(tmp));
+    if (n != 7 && n != 25) {
+        return false;
+    }
+    memset(s->coding, 0, sizeof(s->coding));
+    memcpy(s->coding, tmp, n);
+    s->coding_len = (uint8_t)n;
+    if (s->platform == 1 && n >= 7) {
+        s->vehicle = s->coding[6] & 0x3f;
+        if (s->coding[1] == 0x00 && (s->coding[2] == 2 || s->coding[2] == 4)) {
+            s->speakers = s->coding[2];
+        }
+    }
+    return true;
+}
+
 static void vip_pwr_hold_timer_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
@@ -1285,8 +1330,16 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
         vip_send_bem_car_info(s);
         vip_notify_host(s, "OK DOORS\n");
+    } else if (sscanf(line, "HANDBRAKE %d", &a) == 1) {
+        s->handbrake = (uint8_t)(a ? 1 : 0);
+        /* IPCL(0x06, 0x03) -> VMF(0xA2, 0x02): park-brake / handbrake flag (vipImage.bin 0x2d6e4) */
+        uint8_t pl[2] = { s->handbrake, 0 };
+        vip_enqueue_ipcl(s, 0x06, 0x03, pl, sizeof(pl));
+        vip_notify_host(s, "OK HANDBRAKE\n");
     } else if (sscanf(line, "LIGHTS %d", &a) == 1) {
+        /* Deprecated alias for HANDBRAKE (IPCL 0x06:0x03 is park-brake / handbrake) */
         s->lights_mask = (uint8_t)a;
+        s->handbrake = (uint8_t)(a ? 1 : 0);
         /* IPCL(0x06, 0x03) -> VMF(0xa2, 0x02) */
         uint8_t pl[2] = { s->lights_mask, 0 };
         vip_enqueue_ipcl(s, 0x06, 0x03, pl, sizeof(pl));
@@ -1326,15 +1379,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         s->brand = (b == 1) ? 1 : 2;
         s->vehicle = (uint8_t)(c & 0xff);
         s->can_speed = (d == 2) ? 2 : 1;
-        if (arg1[0]) {
-            memset(s->part_num, ' ', 11);
-            size_t plen = strlen(arg1);
-            if (plen > 11) {
-                plen = 11;
-            }
-            memcpy(s->part_num, arg1, plen);
-            s->part_num[11] = '\0';
-        }
+        vip_set_part_num(s, arg1);
         vip_send_vrm(s);
         vip_send_hw_info(s);
         vip_send_clamp_state(s);
@@ -1352,18 +1397,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (!strncmp(line, "CODING ", 7) || !strncmp(line, "CODING_SYNC ", 12)) {
         bool live = (line[6] == ' ');
         const char *hex = live ? (line + 7) : (line + 12);
-        uint8_t tmp[25];
-        int n = vip_parse_hex_bytes(hex, tmp, sizeof(tmp));
-        if (n == 7 || n == 25) {
-            memset(s->coding, 0, sizeof(s->coding));
-            memcpy(s->coding, tmp, n);
-            s->coding_len = (uint8_t)n;
-            if (s->platform == 1 && n >= 7) {
-                s->vehicle = s->coding[6] & 0x3f;
-                if (s->coding[1] == 0x00 && (s->coding[2] == 2 || s->coding[2] == 4)) {
-                    s->speakers = s->coding[2];
-                }
-            }
+        if (vip_apply_coding_hex(s, hex)) {
             if (live) {
                 vip_send_coding(s);
             }
@@ -1418,10 +1452,54 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         } else {
             vip_notify_host(s, "ERR TUNER\n");
         }
-    } else if (sscanf(line, "RAW %x %x %x %x", &a, &b, &c, &d) >= 2) {
-        uint8_t pl[2] = { (uint8_t)c, (uint8_t)d };
-        vip_enqueue_ipcl(s, (uint8_t)a, (uint8_t)b, pl, 2);
-        vip_notify_host(s, "OK RAW\n");
+    } else if (!strncmp(line, "RAW ", 4)) {
+        unsigned int grp = 0, sub = 0;
+        int consumed = 0;
+        if (sscanf(line + 4, "%x %x%n", &grp, &sub, &consumed) == 2 &&
+            grp <= 0xff && sub <= 0xff &&
+            (line[4 + consumed] == '\0' ||
+             line[4 + consumed] == ' ' ||
+             line[4 + consumed] == '\t')) {
+            const char *rest = line + 4 + consumed;
+            while (*rest == ' ' || *rest == '\t') {
+                rest++;
+            }
+            uint8_t pl[IPCL_MAX_FRAME - 8];
+            int plen = 0;
+            bool ok = true;
+            if (*rest != '\0') {
+                const char *p = rest;
+                int nibs = 0;
+                while (*p) {
+                    if (*p == ' ' || *p == '\t' || *p == ':') {
+                        p++;
+                        continue;
+                    }
+                    if (g_ascii_xdigit_value(*p) < 0) {
+                        ok = false;
+                        break;
+                    }
+                    nibs++;
+                    p++;
+                }
+                if (!ok || (nibs & 1) != 0 || (nibs / 2) > (int)sizeof(pl)) {
+                    ok = false;
+                } else {
+                    plen = vip_parse_hex_bytes(rest, pl, sizeof(pl));
+                    if (plen < 0 || plen != nibs / 2) {
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                vip_enqueue_ipcl(s, (uint8_t)grp, (uint8_t)sub, pl, (uint16_t)plen);
+                vip_notify_host(s, "OK RAW\n");
+            } else {
+                vip_notify_host(s, "ERR RAW\n");
+            }
+        } else {
+            vip_notify_host(s, "ERR RAW\n");
+        }
     } else if (sscanf(line, "%31s", cmd) == 1 && !strcmp(cmd, "PING")) {
         vip_notify_host(s, "PONG rcd330-vip\n");
     } else {
@@ -1432,7 +1510,11 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
 static int vip_chr_can_receive(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
-    return sizeof(s->cmd_buf) - 1 - s->cmd_len;
+    if (s->cmd_overflow) {
+        return (int)sizeof(s->cmd_buf);
+    }
+    int rem = (int)sizeof(s->cmd_buf) - 1 - s->cmd_len;
+    return rem > 0 ? rem : (int)sizeof(s->cmd_buf);
 }
 
 static void vip_chr_receive(void *opaque, const uint8_t *buf, int size)
@@ -1441,13 +1523,21 @@ static void vip_chr_receive(void *opaque, const uint8_t *buf, int size)
     for (int i = 0; i < size; i++) {
         char ch = (char)buf[i];
         if (ch == '\n' || ch == '\r') {
-            if (s->cmd_len > 0) {
+            if (s->cmd_overflow) {
+                vip_notify_host(s, "ERR line too long\n");
+                s->cmd_len = 0;
+                s->cmd_overflow = false;
+            } else if (s->cmd_len > 0) {
                 s->cmd_buf[s->cmd_len] = '\0';
                 vip_process_cmd(s, s->cmd_buf);
                 s->cmd_len = 0;
             }
+        } else if (s->cmd_overflow) {
+            /* Drain remaining bytes of overflowing line until newline */
         } else if (s->cmd_len < (int)sizeof(s->cmd_buf) - 1) {
             s->cmd_buf[s->cmd_len++] = ch;
+        } else {
+            s->cmd_overflow = true;
         }
     }
 }
@@ -1459,6 +1549,8 @@ static void vip_chr_event(void *opaque, QEMUChrEvent event)
         timer_del(s->pwr_hold_timer);
         s->pwr_btn_down = false;
         s->pwr_reboot_fired = false;
+        s->cmd_len = 0;
+        s->cmd_overflow = false;
         if (s->held_keys_mask != 0) {
             for (uint16_t code = 1; code < 16; code++) {
                 if (s->held_keys_mask & (1u << code)) {
@@ -1579,6 +1671,18 @@ static void vip_realize(SSIPeripheral *dev, Error **errp)
     s->ops_sensors[3] = 0;
     memset(s->pss_warm_ram, 0, sizeof(s->pss_warm_ram));
 
+    /* Apply validated qdev startup property overrides (headless / coding-file parity) */
+    s->platform = (s->prop_platform == 2) ? 2 : 1;
+    s->brand = (s->prop_brand == 1) ? 1 : 2;
+    s->vehicle = s->prop_vehicle;
+    s->can_speed = (s->prop_can_speed == 2) ? 2 : 1;
+    s->speakers = (s->prop_speakers == 2) ? 2 : 4;
+    s->eng_mode = s->prop_eng_mode ? 1 : 0;
+    vip_set_part_num(s, s->prop_part_num);
+    if (s->prop_coding_hex && s->prop_coding_hex[0]) {
+        vip_apply_coding_hex(s, s->prop_coding_hex);
+    }
+
     memory_region_init_io(&s->mmio, OBJECT(dev), &vip_mmio_ops, s,
                           "rcd330-vip-mmio", 0x1000);
     qemu_chr_fe_set_handlers(&s->chr, vip_chr_can_receive, vip_chr_receive,
@@ -1602,6 +1706,7 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->q_tail = 0;
     s->q_count = 0;
     s->cmd_len = 0;
+    s->cmd_overflow = false;
     s->startup_synced = false;
     s->ign_state = 2; /* CL_15 ignition on by default */
     s->pwr_off = 0;
@@ -1619,6 +1724,7 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->rhd = 0;
     s->doors_mask = 0;
     s->lights_mask = 0;
+    s->handbrake = 0;
     s->vol_level = 10;
     s->muted = 0;
     s->popup_mode = 0;
@@ -1656,6 +1762,14 @@ static void vip_reset_exit(Object *obj, ResetType type)
 
 static const Property vip_properties[] = {
     DEFINE_PROP_CHR("chardev", Rcd330VipState, chr),
+    DEFINE_PROP_UINT8("platform", Rcd330VipState, prop_platform, 1),
+    DEFINE_PROP_UINT8("brand", Rcd330VipState, prop_brand, 2),
+    DEFINE_PROP_UINT8("vehicle", Rcd330VipState, prop_vehicle, 0x13),
+    DEFINE_PROP_UINT8("can-speed", Rcd330VipState, prop_can_speed, 1),
+    DEFINE_PROP_UINT8("speakers", Rcd330VipState, prop_speakers, 4),
+    DEFINE_PROP_UINT8("eng-mode", Rcd330VipState, prop_eng_mode, 0),
+    DEFINE_PROP_STRING("part-num", Rcd330VipState, prop_part_num),
+    DEFINE_PROP_STRING("coding-hex", Rcd330VipState, prop_coding_hex),
 };
 
 static void vip_class_init(ObjectClass *klass, const void *data)
