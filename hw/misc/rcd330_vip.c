@@ -20,6 +20,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "hw/misc/rcd330_alps_bt.h"
 #include "hw/ssi/ssi.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -159,6 +160,9 @@ struct Rcd330VipState {
     int key_head;
     int key_tail;
     int key_count;
+
+    /* Attached virtual ALPS C210 Bluetooth UART5 backend */
+    Chardev *alps_bt;
 };
 
 MemoryRegion *rcd330_vip_mmio(DeviceState *dev);
@@ -1500,6 +1504,16 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         } else {
             vip_notify_host(s, "ERR RAW\n");
         }
+    } else if (!strcmp(line, "BT") || !strncmp(line, "BT ", 3)) {
+        if (s->alps_bt) {
+            g_autoptr(GString) reply = g_string_new(NULL);
+            rcd330_alps_bt_process_ctl(s->alps_bt, line, reply);
+            if (reply->len > 0) {
+                vip_notify_host(s, reply->str);
+            }
+        } else {
+            vip_notify_host(s, "ERR BT not attached\n");
+        }
     } else if (sscanf(line, "%31s", cmd) == 1 && !strcmp(cmd, "PING")) {
         vip_notify_host(s, "PONG rcd330-vip\n");
     } else {
@@ -1635,6 +1649,11 @@ static const MemoryRegionOps vip_mmio_ops = {
 MemoryRegion *rcd330_vip_mmio(DeviceState *dev)
 {
     return &RCD330_VIP(dev)->mmio;
+}
+
+void rcd330_vip_set_alps_bt(DeviceState *vip, Chardev *bt)
+{
+    RCD330_VIP(vip)->alps_bt = bt;
 }
 
 static void vip_realize(SSIPeripheral *dev, Error **errp)

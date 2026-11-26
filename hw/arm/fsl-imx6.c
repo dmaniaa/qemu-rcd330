@@ -193,7 +193,9 @@ static void fsl_imx6_realize(DeviceState *dev, Error **errp)
             { FSL_IMX6_UART5_ADDR, FSL_IMX6_UART5_IRQ },
         };
 
-        qdev_prop_set_chr(DEVICE(&s->uart[i]), "chardev", serial_hd(i));
+        if (!qemu_chr_fe_backend_connected(&s->uart[i].chr)) {
+            qdev_prop_set_chr(DEVICE(&s->uart[i]), "chardev", serial_hd(i));
+        }
 
         if (!sysbus_realize(SYS_BUS_DEVICE(&s->uart[i]), errp)) {
             return;

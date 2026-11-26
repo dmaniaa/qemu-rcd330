@@ -8,15 +8,19 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "chardev/char.h"
 #include "hw/arm/fsl-imx6.h"
 #include "hw/arm/boot.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/i2c/i2c.h"
+#include "hw/misc/rcd330_alps_bt.h"
 #include "hw/misc/unimp.h"
 #include "hw/sd/sd.h"
 #include "hw/ssi/ssi.h"
 #include "system/blockdev.h"
+#include "system/system.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "system/qtest.h"
@@ -234,6 +238,14 @@ static void rcd330_init(MachineState *machine)
                                  OBJECT(s->canbus[i]), &error_fatal);
     }
 
+    Chardev *alps_bt_chr = NULL;
+    if (!serial_hd(4)) {
+        alps_bt_chr = qemu_chardev_new("rcd330-alps-bt",
+                                       TYPE_CHARDEV_RCD330_ALPS_BT,
+                                       NULL, NULL, &error_fatal);
+        qdev_prop_set_chr(DEVICE(&s->soc.uart[4]), "chardev", alps_bt_chr);
+    }
+
     sysbus_realize(SYS_BUS_DEVICE(&s->soc), &error_fatal);
 
     memory_region_add_subregion(get_system_memory(), FSL_IMX6_MMDC_ADDR,
@@ -314,6 +326,9 @@ static void rcd330_init(MachineState *machine)
             if (spi_bus) {
                 DeviceState *vip = qdev_new("rcd330-vip");
                 qdev_realize_and_unref(vip, BUS(spi_bus), &error_fatal);
+                if (alps_bt_chr) {
+                    rcd330_vip_set_alps_bt(vip, alps_bt_chr);
+                }
                 qdev_connect_gpio_out_named(
                     vip, "srq", 0,
                     qdev_get_gpio_in(DEVICE(&s->soc.gpio[1]), 8));
