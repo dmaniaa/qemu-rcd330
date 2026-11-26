@@ -123,6 +123,9 @@ struct Rcd330VipState {
     uint8_t eng_mode;       /* PQ Adaptation Ch 50: 0 or 1 */
     uint8_t ops_sensors[4]; /* [front, rear, right, left] */
 
+    /* Non-volatile VIP warm RAM for opt/pss type-3 blocks 0..8 (326 bytes used) */
+    uint8_t pss_warm_ram[512];
+
     /* AM/FM Tuner simulation */
     uint16_t fm_freq;       /* in 10 kHz units (FM) or 1 kHz units (AM) */
     uint8_t tuner_band;     /* 0=FM1, 1=FM2, 3=AM */
@@ -834,6 +837,39 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
                 vip_send_hw_info(s);
             }
         }
+        /* opt/pss VIP warm-RAM backup (VMF 0x8D:0x01..0x03 -> IPCL 0x0A:0x04..0x06) */
+        if (grp == 0x0a && sub == 0x04 && plen >= 4) {
+            /* request_vip_warm_ram_data (opt/pss 0xb438): [addr_hi, addr_lo, len_hi, len_lo, ...] */
+            uint16_t addr = ((uint16_t)pl[0] << 8) | pl[1];
+            uint16_t rlen = ((uint16_t)pl[2] << 8) | pl[3];
+            if ((uint32_t)addr < sizeof(s->pss_warm_ram)) {
+                if ((uint32_t)addr + rlen > sizeof(s->pss_warm_ram)) {
+                    rlen = (uint16_t)(sizeof(s->pss_warm_ram) - addr);
+                }
+                if (rlen > IPCL_MAX_FRAME - 16) {
+                    rlen = IPCL_MAX_FRAME - 16;
+                }
+                uint8_t resp[5 + sizeof(s->pss_warm_ram)];
+                resp[0] = (uint8_t)((addr >> 8) & 0xff);
+                resp[1] = (uint8_t)(addr & 0xff);
+                resp[2] = (uint8_t)((rlen >> 8) & 0xff);
+                resp[3] = (uint8_t)(rlen & 0xff);
+                resp[4] = 0x00;
+                memcpy(&resp[5], &s->pss_warm_ram[addr], rlen);
+                /* Replies on IPCL(0x0A, 0x02) -> VMF(0x97, 0x02) PWR_IPCL_MSG_BACKUP_DATA */
+                vip_enqueue_ipcl(s, 0x0a, 0x02, resp, (uint16_t)(5 + rlen));
+            }
+        } else if (grp == 0x0a && sub == 0x05 && plen >= 5) {
+            /* opt/pss warm-RAM write: [addr_hi, addr_lo, len_hi, len_lo, blk_id, data...] */
+            uint16_t addr = ((uint16_t)pl[0] << 8) | pl[1];
+            uint16_t wlen = ((uint16_t)pl[2] << 8) | pl[3];
+            if (wlen <= plen - 5 &&
+                (uint32_t)addr + wlen <= sizeof(s->pss_warm_ram)) {
+                memcpy(&s->pss_warm_ram[addr], &pl[5], wlen);
+            }
+        } else if (grp == 0x0a && sub == 0x06) {
+            /* update_vip_block_info (opt/pss 0xb80c) — accepted silently */
+        }
 
         g_autofree char *line = g_strdup_printf("HOST_TX 0x%02x 0x%02x len=%u\n",
                                                 grp, sub, (unsigned)plen);
@@ -1528,6 +1564,7 @@ static void vip_realize(SSIPeripheral *dev, Error **errp)
     s->ops_sensors[1] = 4;
     s->ops_sensors[2] = 0;
     s->ops_sensors[3] = 0;
+    memset(s->pss_warm_ram, 0, sizeof(s->pss_warm_ram));
 
     memory_region_init_io(&s->mmio, OBJECT(dev), &vip_mmio_ops, s,
                           "rcd330-vip-mmio", 0x1000);
