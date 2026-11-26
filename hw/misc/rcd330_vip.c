@@ -102,6 +102,8 @@ struct Rcd330VipState {
     uint8_t vol_level;      /* 0..30 */
     uint8_t muted;          /* 0/1 */
     uint8_t popup_mode;     /* 0=off, 1=OPS, 3/4=RVC */
+    uint8_t can_lang_valid; /* 0=keep PSS lang, 1=apply can_lang_code */
+    uint8_t can_lang_code;  /* BAP/CAN language code in IPCL(0x06, 0x08)[1] */
 
     /* Last saved HMI audio mode (IPCL 0x08:0x03 [0x01] / 0x08:0x02 [0x81]) */
     uint8_t audio_pri;
@@ -321,6 +323,8 @@ static void vip_send_bem_car_info(Rcd330VipState *s)
      */
     uint8_t pl[38];
     memset(pl, 0, sizeof(pl));
+    pl[0] = s->can_lang_valid ? 1 : 0;
+    pl[1] = s->can_lang_code;
     pl[2] = (s->batt_dv <= 115) ? 1 : 0;
     pl[3] = (s->batt_dv <= 105) ? 1 : 0;
     pl[5] = (s->doors_mask & 16) ? 1 : 0;
@@ -1261,6 +1265,11 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         s->ext_temp_c = (int8_t)a;
         vip_send_car_status(s);
         vip_notify_host(s, "OK TEMP\n");
+    } else if (sscanf(line, "LANG %d %d", &a, &b) == 2) {
+        s->can_lang_valid = a ? 1 : 0;
+        s->can_lang_code = (uint8_t)(b & 0xff);
+        vip_send_bem_car_info(s);
+        vip_notify_host(s, "OK LANG\n");
     } else if (sscanf(line, "DOORS %d", &a) == 1) {
         s->doors_mask = (uint8_t)a;
         /* IPCL(0x06, 0x0c) -> VMF(0xa2, 0x09): [4, fl, fr, rl, rr, trunk, hood] */
@@ -1613,6 +1622,8 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->vol_level = 10;
     s->muted = 0;
     s->popup_mode = 0;
+    s->can_lang_valid = 0;
+    s->can_lang_code = 0;
     s->audio_pri = 0x01;
     s->audio_sec = 0x01;
     s->audio_main_page = 0x01;
