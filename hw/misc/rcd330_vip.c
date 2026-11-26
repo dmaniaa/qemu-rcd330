@@ -855,7 +855,9 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
                 resp[2] = (uint8_t)((rlen >> 8) & 0xff);
                 resp[3] = (uint8_t)(rlen & 0xff);
                 resp[4] = 0x00;
-                memcpy(&resp[5], &s->pss_warm_ram[addr], rlen);
+                if (rlen > 0) {
+                    memcpy(&resp[5], &s->pss_warm_ram[addr], rlen);
+                }
                 /* Replies on IPCL(0x0A, 0x02) -> VMF(0x97, 0x02) PWR_IPCL_MSG_BACKUP_DATA */
                 vip_enqueue_ipcl(s, 0x0a, 0x02, resp, (uint16_t)(5 + rlen));
             }
@@ -865,7 +867,9 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
             uint16_t wlen = ((uint16_t)pl[2] << 8) | pl[3];
             if (wlen <= plen - 5 &&
                 (uint32_t)addr + wlen <= sizeof(s->pss_warm_ram)) {
-                memcpy(&s->pss_warm_ram[addr], &pl[5], wlen);
+                if (wlen > 0) {
+                    memcpy(&s->pss_warm_ram[addr], &pl[5], wlen);
+                }
             }
         } else if (grp == 0x0a && sub == 0x06) {
             /* update_vip_block_info (opt/pss 0xb80c) — accepted silently */
