@@ -22,12 +22,15 @@
 #include "qemu/fifo8.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "chardev/char.h"
 #include "hw/misc/rcd330_alps_bt.h"
 #include "qom/object.h"
 #include "system/reset.h"
 
 #define ALPS_BT_OUTBUF_SZ 4096
+/* C210 firmware boot time from BT_RST release to ASIP_INIT (assumed) */
+#define ALPS_BT_BOOT_DELAY_MS 500
 #define ALPS_BT_RXBUF_SZ  2048
 
 /* Host -> ALPS start nibble 0xA0 (DAT_000b5dec); ALPS -> Host 0xD0 (DAT_000b5ded) */
@@ -45,8 +48,17 @@ struct Rcd330AlpsBtChardev {
 
     Fifo8 outbuf;
     QEMUBH *tx_bh;
+    QEMUTimer *boot_timer;  /* C210 boot after BT_RST release */
+    /*
+     * After ASIP_INIT the module holds further DATA frames until the host
+     * ACKs it: opt/bt's UART parser (0x57320) returns on ASIP_INIT and drops
+     * the rest of that read chunk, so a back-to-back 0x0401 would be lost.
+     */
+    Fifo8 held;
+    bool hold_tx;
     uint32_t max_be_can_write;
     bool defer_tx;
+    bool in_reset;          /* BT_RST (GPIO6_16 / gpio176) held low or booting */
 
     uint8_t rx_buf[ALPS_BT_RXBUF_SZ];
     size_t rx_len;
@@ -105,6 +117,8 @@ static uint16_t alps_crc16(const uint8_t *buf, size_t len)
     return crc;
 }
 
+static void alps_release_held(Rcd330AlpsBtChardev *s);
+
 static void alps_send_more(Rcd330AlpsBtChardev *s)
 {
     Chardev *chr = CHARDEV(s);
@@ -139,21 +153,29 @@ static void alps_send_more(Rcd330AlpsBtChardev *s)
         qemu_chr_be_write(chr, ptr, (int)chunk_sz);
         avail -= chunk_sz;
     }
+    if (!s->hold_tx && !fifo8_is_empty(&s->held) &&
+        fifo8_num_free(&s->outbuf) > 0) {
+        qemu_bh_schedule(s->tx_bh);
+    }
 }
 
 static void alps_bt_tx_bh_cb(void *opaque)
 {
     Rcd330AlpsBtChardev *s = RCD330_ALPS_BT_CHARDEV(opaque);
+    if (!s->hold_tx && !fifo8_is_empty(&s->held)) {
+        alps_release_held(s);
+        return;
+    }
     alps_send_more(s);
 }
 
-static void alps_queue_raw_frame(Rcd330AlpsBtChardev *s, uint8_t hdr0,
+static bool alps_queue_raw_frame(Rcd330AlpsBtChardev *s, uint8_t hdr0,
                                  uint8_t seq, const uint8_t *body,
                                  uint16_t len11, bool asip_reset)
 {
     uint8_t frame[4 + 1040 + 2];
     if (len11 > 1040) {
-        return;
+        return false;
     }
     frame[0] = hdr0;
     frame[1] = (uint8_t)(len11 & 0xff);
@@ -169,12 +191,41 @@ static void alps_queue_raw_frame(Rcd330AlpsBtChardev *s, uint8_t hdr0,
     frame[5 + len11] = (uint8_t)((crc >> 8) & 0xff);
 
     uint32_t total = (uint32_t)(6 + len11);
-    if (fifo8_num_free(&s->outbuf) >= total) {
-        fifo8_push_all(&s->outbuf, frame, total);
-        if (!s->defer_tx) {
-            alps_send_more(s);
+    if (s->hold_tx && hdr0 == ALPS_DEV_DATA) {
+        if (fifo8_num_free(&s->held) < total) {
+            return false;
         }
+        fifo8_push_all(&s->held, frame, total);
+        return true;
     }
+    if (fifo8_num_free(&s->outbuf) < total) {
+        return false;
+    }
+    fifo8_push_all(&s->outbuf, frame, total);
+    if (asip_reset && hdr0 == ALPS_DEV_DATA) {
+        s->hold_tx = true;
+    }
+    if (!s->defer_tx) {
+        alps_send_more(s);
+    }
+    return true;
+}
+
+static void alps_release_held(Rcd330AlpsBtChardev *s)
+{
+    s->hold_tx = false;
+    while (!fifo8_is_empty(&s->held) && fifo8_num_free(&s->outbuf) > 0) {
+        uint32_t n = 0;
+        const uint8_t *p = fifo8_pop_bufptr(&s->held,
+                                            MIN(fifo8_num_used(&s->held),
+                                                fifo8_num_free(&s->outbuf)),
+                                            &n);
+        if (!p || n == 0) {
+            break;
+        }
+        fifo8_push_all(&s->outbuf, p, n);
+    }
+    alps_send_more(s);
 }
 
 static void alps_queue_ack(Rcd330AlpsBtChardev *s, uint8_t seq)
@@ -206,8 +257,9 @@ static void alps_queue_sub_msg(Rcd330AlpsBtChardev *s, uint8_t subhdr,
         body[3 + app_len] = 0x00;
     }
     uint8_t seq = s->tx_seq & 0x07;
-    s->tx_seq = (uint8_t)((seq + 1) & 0x07);
-    alps_queue_raw_frame(s, ALPS_DEV_DATA, seq, body, len11, false);
+    if (alps_queue_raw_frame(s, ALPS_DEV_DATA, seq, body, len11, false)) {
+        s->tx_seq = (uint8_t)((seq + 1) & 0x07);
+    }
 }
 
 static void alps_queue_app_msg(Rcd330AlpsBtChardev *s, uint16_t opcode,
@@ -614,12 +666,17 @@ static void alps_handle_rx_frame(Rcd330AlpsBtChardev *s, const uint8_t *frame,
         s->rx_seq = 0;
         s->tx_seq = 0;
         fifo8_reset(&s->outbuf);
+        fifo8_reset(&s->held);
+        s->hold_tx = false;
         alps_queue_startup(s);
         return;
     }
 
     if (hdr0 & 0x01) {
-        /* Host ACK frame */
+        /* Host ACK frame: the ACK of ASIP_INIT (seq 0) lets 0x0401 go out */
+        if (s->hold_tx && seq == 0) {
+            alps_release_held(s);
+        }
         return;
     }
     if (hdr0 & 0x02) {
@@ -695,6 +752,10 @@ static int alps_bt_chr_write(Chardev *chr, const uint8_t *buf, int len)
 {
     Rcd330AlpsBtChardev *s = RCD330_ALPS_BT_CHARDEV(chr);
     int off = 0;
+    if (s->in_reset) {
+        /* A C210 held in reset does not listen on its UART */
+        return len;
+    }
 
     while (off < len) {
         size_t space = sizeof(s->rx_buf) - s->rx_len;
@@ -778,6 +839,22 @@ void rcd330_alps_bt_process_ctl(Chardev *chr, const char *line, GString *reply)
             s->codec_src,
             s->connected ? 1 : 0,
             call_state_str(s->call_state));
+        return;
+    }
+
+    if (!strcmp(line, "BT INFO")) {
+        g_string_append_printf(
+            reply,
+            "ECNR=%u PATH=%u CODEC=%u CONNECTED=%u CALL=%s CMD_COUNT=%u RX_SEQ=%u TX_SEQ=%u LOCAL_NAME=%s\n",
+            s->ecnr_enabled ? 1 : 0,
+            s->audio_path,
+            s->codec_src,
+            s->connected ? 1 : 0,
+            call_state_str(s->call_state),
+            s->cmd_count,
+            s->rx_seq,
+            s->tx_seq,
+            s->local_name);
         return;
     }
 
@@ -974,6 +1051,8 @@ static void alps_bt_reset(void *opaque)
         qemu_bh_cancel(s->tx_bh);
     }
     fifo8_reset(&s->outbuf);
+    fifo8_reset(&s->held);
+    s->hold_tx = false;
     s->max_be_can_write = 0;
     s->rx_len = 0;
     s->rx_seq = 0;
@@ -1007,6 +1086,10 @@ static void alps_bt_reset(void *opaque)
     s->a2dp_artist[0] = '\0';
     s->a2dp_album[0] = '\0';
 
+    s->in_reset = false;
+    if (s->boot_timer) {
+        timer_del(s->boot_timer);
+    }
     s->defer_tx = true;
     alps_queue_startup(s);
     s->defer_tx = false;
@@ -1015,16 +1098,58 @@ static void alps_bt_reset(void *opaque)
     }
 }
 
+static void alps_bt_boot_done(void *opaque)
+{
+    alps_bt_reset(opaque);
+}
+
+/*
+ * opt/bt bt_hw_init (0x51a38) pulses the C210 reset line, GPIO 176
+ * (hal_gpio_write 1 = low, 200 us, 2 = high); the guest hal shim mirrors it
+ * to rcd330-vip MMIO +0x28. While the line is low the module is silent;
+ * releasing it reboots the module, which then emits ASIP_INIT +
+ * BT_APPL_APP_INIT_IND (0x0401) that BtConfigInitSM waits for.
+ */
+void rcd330_alps_bt_set_reset(Chardev *chr, bool asserted)
+{
+    Rcd330AlpsBtChardev *s = RCD330_ALPS_BT_CHARDEV(chr);
+
+    if (asserted) {
+        if (s->tx_bh) {
+            qemu_bh_cancel(s->tx_bh);
+        }
+        timer_del(s->boot_timer);
+        fifo8_reset(&s->outbuf);
+        fifo8_reset(&s->held);
+        s->hold_tx = false;
+        s->rx_len = 0;
+        s->in_reset = true;
+    } else if (s->in_reset && !timer_pending(s->boot_timer)) {
+        /*
+         * bt_hw_init releases reset *before* HCITX_UART_InitPort (0x59388)
+         * opens and tcflush()es /dev/ttymxc4, so the module's boot time is
+         * what lets the real startup frames land after the port is set up.
+         */
+        timer_mod(s->boot_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                                 ALPS_BT_BOOT_DELAY_MS);
+    }
+}
+
 static void alps_bt_chr_finalize(Object *obj)
 {
     Rcd330AlpsBtChardev *s = RCD330_ALPS_BT_CHARDEV(obj);
 
     qemu_unregister_reset(alps_bt_reset, s);
+    if (s->boot_timer) {
+        timer_free(s->boot_timer);
+        s->boot_timer = NULL;
+    }
     if (s->tx_bh) {
         qemu_bh_delete(s->tx_bh);
         s->tx_bh = NULL;
     }
     fifo8_destroy(&s->outbuf);
+    fifo8_destroy(&s->held);
 }
 
 static bool alps_bt_chr_open(Chardev *chr, ChardevBackend *backend,
@@ -1033,7 +1158,9 @@ static bool alps_bt_chr_open(Chardev *chr, ChardevBackend *backend,
     Rcd330AlpsBtChardev *s = RCD330_ALPS_BT_CHARDEV(chr);
 
     fifo8_create(&s->outbuf, ALPS_BT_OUTBUF_SZ);
+    fifo8_create(&s->held, ALPS_BT_OUTBUF_SZ);
     s->tx_bh = qemu_bh_new(alps_bt_tx_bh_cb, s);
+    s->boot_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, alps_bt_boot_done, s);
     alps_bt_reset(s);
     qemu_register_reset(alps_bt_reset, s);
 

@@ -339,7 +339,8 @@ static bool imx6_ipu_gfx_update(void *opaque)
     int fg_bpp = 32;
     uint32_t fg_row_bytes = 0;
     uint32_t ch_en1 = s->regs[IPU_IDMAC_CH_EN_1 >> 2];
-    if (ch_en1 & (1u << 27)) {
+    uint32_t com_conf = s->regs[DP_COM_CONF_SYNC >> 2];
+    if ((ch_en1 & (1u << 27)) && (com_conf & DP_COM_CONF_FG_EN)) {
         uint32_t fg_phys = imx6_ipu_get_ch_addr(s, 27, &fg_bpp);
         fg_row_bytes = RCD330_WIDTH * (fg_bpp / 8);
         uint32_t fg_frame_bytes = fg_row_bytes * RCD330_HEIGHT;
@@ -350,7 +351,6 @@ static bool imx6_ipu_gfx_update(void *opaque)
         }
     }
 
-    uint32_t com_conf = s->regs[DP_COM_CONF_SYNC >> 2];
     uint32_t gw_ctrl = s->regs[DP_GRAPH_WIND_CTRL_SYNC >> 2];
     uint32_t fg_pos = s->regs[DP_FG_POS_SYNC >> 2];
     int fg_xp = (int)((fg_pos >> 16) & 0x7ffu);

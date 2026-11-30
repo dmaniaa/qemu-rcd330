@@ -66,7 +66,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMXSerialState, IMX_SERIAL)
 
 #define UCR1_TRDYEN     (1<<13)   /* Tx Ready Interrupt Enable */
 #define UCR1_RRDYEN     (1<<9)    /* Rx Ready Interrupt Enable */
+#define UCR1_RDMAEN     (1<<8)    /* Rx DMA Enable */
 #define UCR1_TXMPTYEN   (1<<6)    /* Tx Empty Interrupt Enable */
+#define UCR1_TDMAEN     (1<<3)    /* Tx DMA Enable */
+#define UCR1_ATDMAEN    (1<<2)    /* Ageing Timer DMA Enable */
 #define UCR1_UARTEN     (1<<0)    /* UART Enable */
 
 #define UCR2_ATEN       (1<<3)    /* Ageing Timer Enable */
@@ -77,6 +80,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMXSerialState, IMX_SERIAL)
 #define UCR4_DREN       BIT(0)    /* Receive Data Ready interrupt enable */
 #define UCR4_OREN       BIT(1)    /* Overrun interrupt enable */
 #define UCR4_TCEN       BIT(3)    /* TX complete interrupt enable */
+#define UCR4_IDDMAEN    BIT(6)    /* IDLE DMA Enable */
 #define UCR4_WKEN       BIT(7)    /* WAKE interrupt enable */
 
 #define UTS1_TXEMPTY    (1<<6)
@@ -122,6 +126,7 @@ struct IMXSerialState {
     uint32_t ucr4;
 
     qemu_irq irq;
+    qemu_irq dma_rx_req;
     CharFrontend chr;
 };
 

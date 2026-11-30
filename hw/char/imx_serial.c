@@ -94,6 +94,8 @@ static void imx_update(IMXSerialState *s)
     usr2 = s->usr2 & mask;
 
     qemu_set_irq(s->irq, usr1 || usr2);
+    qemu_set_irq(s->dma_rx_req,
+                 ((s->ucr1 & UCR1_RDMAEN) && !(s->uts1 & UTS1_RXEMPTY)) ? 1 : 0);
 }
 
 static void imx_serial_rx_fifo_push(IMXSerialState *s, uint32_t value)
@@ -462,6 +464,7 @@ static void imx_serial_init(Object *obj)
                           TYPE_IMX_SERIAL, 0x1000);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->dma_rx_req, "dma-rx-req", 1);
 }
 
 static const Property imx_serial_properties[] = {

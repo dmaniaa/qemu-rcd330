@@ -50,6 +50,8 @@ static void fsl_imx6_init(Object *obj)
 
     object_initialize_child(obj, "snvs", &s->snvs, TYPE_IMX7_SNVS);
 
+    object_initialize_child(obj, "sdma", &s->sdma, TYPE_IMX_SDMA);
+
     for (i = 0; i < FSL_IMX6_NUM_UARTS; i++) {
         snprintf(name, NAME_SIZE, "uart%d", i + 1);
         object_initialize_child(obj, name, &s->uart[i], TYPE_IMX_SERIAL);
@@ -180,17 +182,25 @@ static void fsl_imx6_realize(DeviceState *dev, Error **errp)
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->src), 0, FSL_IMX6_SRC_ADDR);
 
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->sdma), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->sdma), 0, FSL_IMX6_SDMA_ADDR);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->sdma), 0,
+                       qdev_get_gpio_in(gic, FSL_IMX6_SDMA_IRQ));
+
     /* Initialize all UARTs */
     for (i = 0; i < FSL_IMX6_NUM_UARTS; i++) {
         static const struct {
             hwaddr addr;
             unsigned int irq;
+            int sdma_rx_event;
         } serial_table[FSL_IMX6_NUM_UARTS] = {
-            { FSL_IMX6_UART1_ADDR, FSL_IMX6_UART1_IRQ },
-            { FSL_IMX6_UART2_ADDR, FSL_IMX6_UART2_IRQ },
-            { FSL_IMX6_UART3_ADDR, FSL_IMX6_UART3_IRQ },
-            { FSL_IMX6_UART4_ADDR, FSL_IMX6_UART4_IRQ },
-            { FSL_IMX6_UART5_ADDR, FSL_IMX6_UART5_IRQ },
+            { FSL_IMX6_UART1_ADDR, FSL_IMX6_UART1_IRQ, 25 },
+            { FSL_IMX6_UART2_ADDR, FSL_IMX6_UART2_IRQ, 27 },
+            { FSL_IMX6_UART3_ADDR, FSL_IMX6_UART3_IRQ, 29 },
+            { FSL_IMX6_UART4_ADDR, FSL_IMX6_UART4_IRQ, 31 },
+            { FSL_IMX6_UART5_ADDR, FSL_IMX6_UART5_IRQ, 33 },
         };
 
         if (!qemu_chr_fe_backend_connected(&s->uart[i].chr)) {
@@ -204,6 +214,10 @@ static void fsl_imx6_realize(DeviceState *dev, Error **errp)
         sysbus_mmio_map(SYS_BUS_DEVICE(&s->uart[i]), 0, serial_table[i].addr);
         sysbus_connect_irq(SYS_BUS_DEVICE(&s->uart[i]), 0,
                            qdev_get_gpio_in(gic, serial_table[i].irq));
+        qdev_connect_gpio_out_named(DEVICE(&s->uart[i]), "dma-rx-req", 0,
+                                    qdev_get_gpio_in_named(DEVICE(&s->sdma),
+                                                           "dma-req",
+                                                           serial_table[i].sdma_rx_event));
     }
 
     object_property_set_link(OBJECT(&s->gpt), "clock-control-module",

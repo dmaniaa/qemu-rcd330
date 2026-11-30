@@ -530,6 +530,7 @@ config FSL_IMX6
     select IMX_FEC
     select IMX_GPT
     select IMX_I2C
+    select IMX_SDMA
     select IMX_SERIAL
     select IMX_SPI
     select IMX_USBPHY

@@ -14,6 +14,7 @@
 #define TYPE_CHARDEV_RCD330_ALPS_BT "chardev-rcd330-alps-bt"
 
 void rcd330_alps_bt_process_ctl(Chardev *chr, const char *line, GString *reply);
+void rcd330_alps_bt_set_reset(Chardev *chr, bool asserted);
 void rcd330_vip_set_alps_bt(DeviceState *vip, Chardev *bt);
 
 #endif /* HW_MISC_RCD330_ALPS_BT_H */

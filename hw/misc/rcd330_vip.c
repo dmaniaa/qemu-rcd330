@@ -711,21 +711,19 @@ static void vip_update_rds_from_freq(Rcd330VipState *s)
              s->fm_freq / 100, s->fm_freq % 100);
 }
 
-static void vip_send_station_list_band(Rcd330VipState *s, bool for_am)
+#define VIP_STATION_LIST_LEN ARRAY_SIZE(vip_fm_presets)
+
+static void vip_build_sorted_station_list(const Rcd330VipState *s, bool for_am,
+                                          VipFmPreset sorted[VIP_STATION_LIST_LEN])
 {
-    /*
-     * IPCL(0x05, 0x00) -> VMF(0x6f, 0x00) VAMFMProxy case 0x40 (0xae28c):
-     *   [0x40, list_band (1=FM, 2=AM), entries...] where each 12-byte entry is:
-     *   [freq_lo, freq_hi, flags, ps[0..7], sig]
-     */
+    QEMU_BUILD_BUG_ON(ARRAY_SIZE(vip_am_presets) != ARRAY_SIZE(vip_fm_presets));
     const VipFmPreset *src = for_am ? vip_am_presets : vip_fm_presets;
-    VipFmPreset sorted[ARRAY_SIZE(vip_fm_presets)];
-    memcpy(sorted, src, sizeof(sorted));
+    memcpy(sorted, src, sizeof(VipFmPreset) * VIP_STATION_LIST_LEN);
 
     if (s->sort_mode == 0x09) {
         /* Sort alphabetically by PS */
-        for (size_t i = 0; i < ARRAY_SIZE(sorted); i++) {
-            for (size_t j = i + 1; j < ARRAY_SIZE(sorted); j++) {
+        for (size_t i = 0; i < VIP_STATION_LIST_LEN; i++) {
+            for (size_t j = i + 1; j < VIP_STATION_LIST_LEN; j++) {
                 if (strncmp(sorted[j].ps, sorted[i].ps, 8) < 0) {
                     VipFmPreset tmp = sorted[i];
                     sorted[i] = sorted[j];
@@ -735,8 +733,8 @@ static void vip_send_station_list_band(Rcd330VipState *s, bool for_am)
         }
     } else if (s->sort_mode == 0x0a) {
         /* Sort by signal strength descending */
-        for (size_t i = 0; i < ARRAY_SIZE(sorted); i++) {
-            for (size_t j = i + 1; j < ARRAY_SIZE(sorted); j++) {
+        for (size_t i = 0; i < VIP_STATION_LIST_LEN; i++) {
+            for (size_t j = i + 1; j < VIP_STATION_LIST_LEN; j++) {
                 if (sorted[j].sig > sorted[i].sig) {
                     VipFmPreset tmp = sorted[i];
                     sorted[i] = sorted[j];
@@ -745,12 +743,23 @@ static void vip_send_station_list_band(Rcd330VipState *s, bool for_am)
             }
         }
     }
+}
 
-    uint8_t list[2 + ARRAY_SIZE(sorted) * 12];
+static void vip_send_station_list_band(Rcd330VipState *s, bool for_am)
+{
+    /*
+     * IPCL(0x05, 0x00) -> VMF(0x6f, 0x00) VAMFMProxy case 0x40 (0xae28c):
+     *   [0x40, list_band (1=FM, 2=AM), entries...] where each 12-byte entry is:
+     *   [freq_lo, freq_hi, flags, ps[0..7], sig]
+     */
+    VipFmPreset sorted[VIP_STATION_LIST_LEN];
+    vip_build_sorted_station_list(s, for_am, sorted);
+
+    uint8_t list[2 + VIP_STATION_LIST_LEN * 12];
     memset(list, 0, sizeof(list));
     list[0] = 0x40;
     list[1] = for_am ? 0x02 : 0x01;
-    for (size_t i = 0; i < ARRAY_SIZE(sorted); i++) {
+    for (size_t i = 0; i < VIP_STATION_LIST_LEN; i++) {
         uint8_t *e = &list[2 + i * 12];
         e[0] = (uint8_t)(sorted[i].freq & 0xff);
         e[1] = (uint8_t)((sorted[i].freq >> 8) & 0xff);
@@ -1093,10 +1102,12 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
     } else if (pl[0] == 0x31) {
         vip_send_station_list(s);
     } else if (plen >= 2 && pl[0] == 0x33) {
-        /* 0xad88c: band-type / list switch */
+        /* 0xad88c / vip 0x36322: band-type select (0x01=FM, 0x02=AM) */
         vip_tuner_stop_op(s, NULL);
-        if (pl[1] == 0x02) {
-            vip_tuner_switch_band(s, vip_tuner_is_am(s) ? 0 : 3);
+        if (pl[1] == 0x01 && vip_tuner_is_am(s)) {
+            vip_tuner_switch_band(s, 0);
+        } else if (pl[1] == 0x02 && !vip_tuner_is_am(s)) {
+            vip_tuner_switch_band(s, 3);
         } else {
             s->tuner_state = VIP_TUNER_ST_TUNED;
             vip_send_tuner_status_only(s);
@@ -1293,10 +1304,11 @@ static void vip_handle_tuner_cmd(Rcd330VipState *s, const uint8_t *pl, uint16_t 
         /* vip 0x33d78: tune 1-based station list index */
         vip_tuner_stop_op(s, NULL);
         bool am = vip_tuner_is_am(s);
-        const VipFmPreset *src = am ? vip_am_presets : vip_fm_presets;
+        VipFmPreset sorted[VIP_STATION_LIST_LEN];
+        vip_build_sorted_station_list(s, am, sorted);
         uint8_t idx = pl[1] ? (uint8_t)(pl[1] - 1) : 0;
-        if (idx < ARRAY_SIZE(vip_fm_presets)) {
-            s->fm_freq = src[idx].freq;
+        if (idx < VIP_STATION_LIST_LEN) {
+            s->fm_freq = sorted[idx].freq;
             s->active_preset = 0;
             vip_update_rds_from_freq(s);
         }
@@ -2262,8 +2274,10 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         int n = vip_parse_coding_hex(hex, tmp);
         if (n < 0) {
             vip_notify_host(s, "ERR CODING\n");
-        } else if (live && s->platform == 1 && n == 7 &&
-                   !vip_validate_pq_coding(tmp)) {
+        } else if (live &&
+                   ((s->platform == 1 && n != 7) ||
+                    (s->platform == 2 && n != 25) ||
+                    (s->platform == 1 && !vip_validate_pq_coding(tmp)))) {
             vip_notify_host(s, "ERR CODING_INVALID\n");
         } else {
             vip_commit_coding_bytes(s, tmp, n);
@@ -2567,6 +2581,14 @@ static void vip_mmio_write(void *opaque, hwaddr offset, uint64_t val, unsigned s
             }
         }
         s->mmio_tx_len = 0;
+    } else if (offset == 0x28) {
+        /*
+         * BT_RST mirror: the guest hal shim forwards writes to the emulated
+         * /sys/class/gpio/gpio176/value here (bit 0: 0 = reset low, 1 = high).
+         */
+        if (s->alps_bt) {
+            rcd330_alps_bt_set_reset(s->alps_bt, (val & 1u) == 0);
+        }
     }
 }
 
