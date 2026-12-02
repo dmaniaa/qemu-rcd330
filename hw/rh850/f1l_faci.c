@@ -13,6 +13,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
+#include "migration/vmstate.h"
 #include "hw/rh850/f1l_faci.h"
 
 #define FACI_FASTAT     0x10
@@ -407,6 +408,39 @@ static void faci_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->prd_rom);
 }
 
+static int faci_post_load(void *opaque, int version_id)
+{
+    RH850F1LFaciState *s = opaque;
+    memory_region_set_enabled(&s->bflash_rom, s->bflsel != 0);
+    return 0;
+}
+
+static const VMStateDescription vmstate_f1l_faci = {
+    .name = TYPE_RH850_F1L_FACI,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = faci_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(fastat, RH850F1LFaciState),
+        VMSTATE_UINT8(bflsel, RH850F1LFaciState),
+        VMSTATE_UINT8(bfl_cfg, RH850F1LFaciState),
+        VMSTATE_UINT32(fsaddr, RH850F1LFaciState),
+        VMSTATE_UINT32(feaddr, RH850F1LFaciState),
+        VMSTATE_UINT16(fcurame, RH850F1LFaciState),
+        VMSTATE_UINT16(fpckar, RH850F1LFaciState),
+        VMSTATE_UINT32(fstatr, RH850F1LFaciState),
+        VMSTATE_UINT16(fentryr, RH850F1LFaciState),
+        VMSTATE_UINT32(fbcstat, RH850F1LFaciState),
+        VMSTATE_UINT32(fpsaddr, RH850F1LFaciState),
+        VMSTATE_UINT8(pending_cmd, RH850F1LFaciState),
+        VMSTATE_BOOL(prog_count_set, RH850F1LFaciState),
+        VMSTATE_UINT16(prog_words_left, RH850F1LFaciState),
+        VMSTATE_UINT16(prog_words_idx, RH850F1LFaciState),
+        VMSTATE_UINT16_ARRAY(prog_buf, RH850F1LFaciState, 16),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void faci_finalize(Object *obj)
 {
     RH850F1LFaciState *s = RH850_F1L_FACI(obj);
@@ -420,6 +454,7 @@ static void faci_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->realize = faci_realize;
+    dc->vmsd = &vmstate_f1l_faci;
     rc->phases.hold = faci_reset_hold;
 }
 

@@ -7,6 +7,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/core/irq.h"
+#include "migration/vmstate.h"
 #include "hw/rh850/f1l_periph.h"
 
 /* =========================================================================
@@ -26,6 +27,17 @@ static void port_check_srq(RH850F1LPortState *s)
     if (level != s->last_srq_level) {
         s->last_srq_level = level;
         qemu_set_irq(s->srq_out, level ? 1 : 0);
+    }
+}
+
+static void port_check_rev(RH850F1LPortState *s)
+{
+    /* P9_3 (0xFFC10024 bit 3): active-LOW reverse gear output to i.MX6 gpio44 */
+    uint16_t p9 = s->regs[0x0024 / 2];
+    bool level = (p9 & (1u << 3)) != 0;
+    if (level != s->last_rev_level) {
+        s->last_rev_level = level;
+        qemu_set_irq(s->rev_out, level ? 1 : 0);
     }
 }
 
@@ -96,7 +108,9 @@ static void f1l_port_write(void *opaque, hwaddr addr, uint64_t val,
         uint16_t bits = val & 0xffff;
         uint16_t *p = &s->regs[(group * 4) / 2];
         *p = (*p & ~mask) | (bits & mask);
-        if (group == 10) {
+        if (group == 9) {
+            port_check_rev(s);
+        } else if (group == 10) {
             port_check_srq(s);
         }
         return;
@@ -106,7 +120,9 @@ static void f1l_port_write(void *opaque, hwaddr addr, uint64_t val,
     if (addr >= 0x0700 && addr < 0x0780 && (addr & 3) == 0) {
         int group = (addr - 0x0700) / 4;
         s->regs[(group * 4) / 2] ^= (uint16_t)val;
-        if (group == 10) {
+        if (group == 9) {
+            port_check_rev(s);
+        } else if (group == 10) {
             port_check_srq(s);
         }
         return;
@@ -127,7 +143,9 @@ static void f1l_port_write(void *opaque, hwaddr addr, uint64_t val,
         s->regs[(addr >> 1) + 1] = (uint16_t)((val >> 16) & 0xffff);
     }
 
-    if (addr >= 0x0028 && addr < 0x002c) {
+    if (addr >= 0x0024 && addr < 0x0028) {
+        port_check_rev(s);
+    } else if (addr >= 0x0028 && addr < 0x002c) {
         port_check_srq(s);
     }
 }
@@ -185,15 +203,18 @@ static void f1l_port_reset_hold(Object *obj, ResetType type)
         s->regs[(0x0300 + i * 4) / 2] = 0xffff;
     }
 
-    /* P8_0 (KL30 power-good) HIGH, P10_15 (SRQ) & P10_14 (SPI CS) idle HIGH */
+    /* P8_0 (KL30 power-good) HIGH, P9_3 (REV) HIGH (forward), P10_15/14 HIGH */
     s->regs[0x0220 / 2] = (1u << 0);
     s->input_mask[8] = (1u << 0);
     s->input_val[8] = (1u << 0);
+    s->regs[0x0024 / 2] = (1u << 3);
+    s->regs[0x0224 / 2] = (1u << 3);
     s->regs[0x0028 / 2] = (1u << 15);
     s->regs[0x0228 / 2] = (1u << 14) | (1u << 15);
     s->input_mask[10] = (1u << 14);
     s->input_val[10] = (1u << 14);
     s->last_srq_level = true;
+    s->last_rev_level = true;
     s->last_cs_level = true;
 }
 
@@ -207,7 +228,25 @@ static void f1l_port_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->mmio);
     sysbus_init_irq(sbd, &s->intp9_irq);
     qdev_init_gpio_out_named(dev, &s->srq_out, "srq", 1);
+    qdev_init_gpio_out_named(dev, &s->rev_out, "rev", 1);
 }
+
+static const VMStateDescription vmstate_f1l_port = {
+    .name = TYPE_RH850_F1L_PORT,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_ARRAY(regs, RH850F1LPortState, RH850_F1L_PORT_SIZE / 2),
+        VMSTATE_UINT16_ARRAY(input_mask, RH850F1LPortState,
+                             RH850_F1L_PORT_GROUPS),
+        VMSTATE_UINT16_ARRAY(input_val, RH850F1LPortState,
+                             RH850_F1L_PORT_GROUPS),
+        VMSTATE_BOOL(last_srq_level, RH850F1LPortState),
+        VMSTATE_BOOL(last_rev_level, RH850F1LPortState),
+        VMSTATE_BOOL(last_cs_level, RH850F1LPortState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static void f1l_port_class_init(ObjectClass *oc, const void *data)
 {
@@ -215,6 +254,7 @@ static void f1l_port_class_init(ObjectClass *oc, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
     dc->realize = f1l_port_realize;
+    dc->vmsd = &vmstate_f1l_port;
     rc->phases.hold = f1l_port_reset_hold;
 }
 
@@ -920,12 +960,74 @@ static void f1l_periph_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->riic_te_irq);   /* 4 -> ch 71 */
 }
 
+static int f1l_periph_post_load(void *opaque, int version_id)
+{
+    RH850F1LPeriphState *s = opaque;
+
+    s->rscan_fifo_head %= RH850_F1L_RSCAN_FIFO_DEPTH;
+    if (s->rscan_fifo_count > RH850_F1L_RSCAN_FIFO_DEPTH) {
+        s->rscan_fifo_count = RH850_F1L_RSCAN_FIFO_DEPTH;
+    }
+    if (s->riic_pending_irq_mask != 0 && s->riic_bh) {
+        qemu_bh_schedule(s->riic_bh);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_f1l_can_frame = {
+    .name = TYPE_RH850_F1L_PERIPH "/can-frame",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(id, RH850F1LCanFrame),
+        VMSTATE_UINT32(ptr, RH850F1LCanFrame),
+        VMSTATE_UINT32(df0, RH850F1LCanFrame),
+        VMSTATE_UINT32(df1, RH850F1LCanFrame),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_f1l_periph = {
+    .name = TYPE_RH850_F1L_PERIPH,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = f1l_periph_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(rscan_regs, RH850F1LPeriphState,
+                             RH850_F1L_RSCAN0_SIZE / 4),
+        VMSTATE_STRUCT_ARRAY(rscan_fifo, RH850F1LPeriphState,
+                             RH850_F1L_RSCAN_FIFO_DEPTH, 1,
+                             vmstate_f1l_can_frame, RH850F1LCanFrame),
+        VMSTATE_UINT32(rscan_fifo_head, RH850F1LPeriphState),
+        VMSTATE_UINT32(rscan_fifo_count, RH850F1LPeriphState),
+        VMSTATE_UINT32_ARRAY(riic_regs, RH850F1LPeriphState,
+                             RH850_F1L_RIIC0_SIZE / 4),
+        VMSTATE_BOOL(riic_awaiting_addr, RH850F1LPeriphState),
+        VMSTATE_BOOL(riic_read_mode, RH850F1LPeriphState),
+        VMSTATE_UINT8(riic_pending_irq_mask, RH850F1LPeriphState),
+        VMSTATE_UINT32_ARRAY(adca_regs, RH850F1LPeriphState,
+                             RH850_F1L_ADCA0_SIZE / 4),
+        VMSTATE_UINT16_ARRAY(taud_regs, RH850F1LPeriphState,
+                             RH850_F1L_TAUD0_SIZE / 2),
+        VMSTATE_UINT16_ARRAY(taub_regs, RH850F1LPeriphState,
+                             RH850_F1L_TAUB0_SIZE / 2),
+        VMSTATE_UINT32_ARRAY(tauj_regs, RH850F1LPeriphState,
+                             RH850_F1L_TAUJ0_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(wdta_regs, RH850F1LPeriphState,
+                             RH850_F1L_WDTA0_SIZE / 4),
+        VMSTATE_UINT8_ARRAY(rlin_regs, RH850F1LPeriphState,
+                            RH850_F1L_RLIN3_SIZE),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void f1l_periph_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
     dc->realize = f1l_periph_realize;
+    dc->vmsd = &vmstate_f1l_periph;
     rc->phases.hold = f1l_periph_reset_hold;
 }
 

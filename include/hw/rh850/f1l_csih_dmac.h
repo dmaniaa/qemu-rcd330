@@ -62,6 +62,7 @@ struct RH850F1LCsihDmacState {
     uint8_t rx_buf[sizeof(VipBridgeHdr) + VIP_BRIDGE_MAX_PAYLOAD];
     size_t  rx_len;
     bool    last_srq_level;
+    bool    last_rev_level;
 };
 
 void rh850_f1l_csih_dmac_set_targets(DeviceState *dev, DeviceState *port,

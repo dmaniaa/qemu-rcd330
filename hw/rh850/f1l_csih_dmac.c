@@ -10,6 +10,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "migration/vmstate.h"
 #include "hw/rh850/f1l_csih_dmac.h"
 #include "hw/rh850/f1l_periph.h"
 #include "system/address-spaces.h"
@@ -214,9 +215,11 @@ static void bridge_chr_event(void *opaque, QEMUChrEvent event)
     RH850F1LCsihDmacState *s = opaque;
 
     if (event == CHR_EVENT_OPENED) {
-        uint8_t lvl = s->last_srq_level ? 1 : 0;
+        uint8_t srq_lvl = s->last_srq_level ? 1 : 0;
+        uint8_t rev_lvl = s->last_rev_level ? 1 : 0;
         s->rx_len = 0;
-        bridge_send(s, VIP_BRIDGE_GPIO_SRQ, 0, &lvl, 1);
+        bridge_send(s, VIP_BRIDGE_GPIO_SRQ, 0, &srq_lvl, 1);
+        bridge_send(s, VIP_BRIDGE_GPIO_REV, 0, &rev_lvl, 1);
     } else if (event == CHR_EVENT_CLOSED) {
         s->rx_len = 0;
     }
@@ -229,6 +232,15 @@ static void srq_irq_handler(void *opaque, int n, int level)
 
     s->last_srq_level = (level != 0);
     bridge_send(s, VIP_BRIDGE_GPIO_SRQ, 0, &lvl, 1);
+}
+
+static void rev_irq_handler(void *opaque, int n, int level)
+{
+    RH850F1LCsihDmacState *s = opaque;
+    uint8_t lvl = level ? 1 : 0;
+
+    s->last_rev_level = (level != 0);
+    bridge_send(s, VIP_BRIDGE_GPIO_REV, 0, &lvl, 1);
 }
 
 /* =========================================================================
@@ -460,6 +472,7 @@ static void f1l_csih_dmac_reset_hold(Object *obj, ResetType type)
     memset(s->ch, 0, sizeof(s->ch));
     s->rx_len = 0;
     s->last_srq_level = true;
+    s->last_rev_level = true;
 }
 
 static void f1l_csih_dmac_realize(DeviceState *dev, Error **errp)
@@ -482,10 +495,56 @@ static void f1l_csih_dmac_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->dtfr_mmio);      /* 3 */
 
     qdev_init_gpio_in_named(dev, srq_irq_handler, "srq", 1);
+    qdev_init_gpio_in_named(dev, rev_irq_handler, "rev", 1);
 
     qemu_chr_fe_set_handlers(&s->chr, bridge_chr_can_read, bridge_chr_read,
                              bridge_chr_event, NULL, s, NULL, true);
 }
+
+static int f1l_csih_dmac_post_load(void *opaque, int version_id)
+{
+    RH850F1LCsihDmacState *s = opaque;
+    s->rx_len = 0;
+    return 0;
+}
+
+static const VMStateDescription vmstate_f1l_dmac_ch = {
+    .name = TYPE_RH850_F1L_CSIH_DMAC "/dmac-ch",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(dsa, RH850F1LDmacCh),
+        VMSTATE_UINT32(dda, RH850F1LDmacCh),
+        VMSTATE_UINT16(dtc, RH850F1LDmacCh),
+        VMSTATE_UINT16(dtct, RH850F1LDmacCh),
+        VMSTATE_UINT8(dcen, RH850F1LDmacCh),
+        VMSTATE_UINT16(dtfr, RH850F1LDmacCh),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_f1l_csih_dmac = {
+    .name = TYPE_RH850_F1L_CSIH_DMAC,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = f1l_csih_dmac_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(csih_ctl_regs, RH850F1LCsihDmacState,
+                             RH850_F1L_CSIH3_CTL_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(csih_data_regs, RH850F1LCsihDmacState,
+                             RH850_F1L_CSIH3_DATA_SIZE / 4),
+        VMSTATE_UINT8(tx_byte0, RH850F1LCsihDmacState),
+        VMSTATE_BOOL(tx_byte0_valid, RH850F1LCsihDmacState),
+        VMSTATE_UINT8(rx0h, RH850F1LCsihDmacState),
+        VMSTATE_UINT32(dmor, RH850F1LCsihDmacState),
+        VMSTATE_UINT32(dmactl, RH850F1LCsihDmacState),
+        VMSTATE_STRUCT_ARRAY(ch, RH850F1LCsihDmacState, RH850_F1L_DMAC_NUM_CH,
+                             1, vmstate_f1l_dmac_ch, RH850F1LDmacCh),
+        VMSTATE_BOOL(last_srq_level, RH850F1LCsihDmacState),
+        VMSTATE_BOOL(last_rev_level, RH850F1LCsihDmacState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const Property f1l_csih_dmac_properties[] = {
     DEFINE_PROP_CHR("chardev", RH850F1LCsihDmacState, chr),
@@ -497,6 +556,7 @@ static void f1l_csih_dmac_class_init(ObjectClass *oc, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
     dc->realize = f1l_csih_dmac_realize;
+    dc->vmsd = &vmstate_f1l_csih_dmac;
     device_class_set_props(dc, f1l_csih_dmac_properties);
     rc->phases.hold = f1l_csih_dmac_reset_hold;
 }

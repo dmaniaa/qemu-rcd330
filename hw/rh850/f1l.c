@@ -175,11 +175,31 @@ static const MemoryRegionOps rh850_f1l_cflash_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
+#define RH850_F1L_STOCK_TRAILER_SIZE 12u
+#define RH850_F1L_MAX_IMAGE_FILE     (16 * MiB)
+
 static void rh850_f1l_load_image(const char *filename)
 {
+    struct stat st;
     g_autofree char *buf = NULL;
     gsize len = 0;
     GError *gerr = NULL;
+
+    if (stat(filename, &st) != 0) {
+        error_report("could not stat image '%s': %s", filename,
+                     strerror(errno));
+        exit(1);
+    }
+    if (st.st_size == 0) {
+        error_report("image '%s' is empty (0 bytes)", filename);
+        exit(1);
+    }
+    if ((uint64_t)st.st_size > RH850_F1L_MAX_IMAGE_FILE) {
+        error_report("image '%s' is too large (%" PRId64 " bytes, max %" PRIu64 ")",
+                     filename, (int64_t)st.st_size,
+                     (uint64_t)RH850_F1L_MAX_IMAGE_FILE);
+        exit(1);
+    }
 
     if (!g_file_get_contents(filename, &buf, &len, &gerr)) {
         error_report("could not read image '%s': %s", filename, gerr->message);
@@ -200,11 +220,14 @@ static void rh850_f1l_load_image(const char *filename)
 
     if (len > RH850_F1L_CFLASH_SIZE) {
         /* Stock vipImage.bin is 1 MiB + 12-byte metadata trailer */
+        if (len != RH850_F1L_CFLASH_SIZE + RH850_F1L_STOCK_TRAILER_SIZE) {
+            warn_report("rh850-f1l: raw image '%s' (%zu bytes) exceeds 1 MiB "
+                        "Code Flash; truncating to %" PRIu64 " bytes",
+                        filename, (size_t)len, (uint64_t)RH850_F1L_CFLASH_SIZE);
+        }
         len = RH850_F1L_CFLASH_SIZE;
     }
-    if (len > 0) {
-        rom_add_blob_fixed("rh850-f1l.cflash", buf, len, RH850_F1L_CFLASH_BASE);
-    }
+    rom_add_blob_fixed("rh850-f1l.cflash", buf, len, RH850_F1L_CFLASH_BASE);
 }
 
 static void rh850_f1l_init(MachineState *machine)
@@ -388,6 +411,9 @@ static void rh850_f1l_init(MachineState *machine)
         qdev_connect_gpio_out_named(DEVICE(&s->port), "srq", 0,
                                     qdev_get_gpio_in_named(DEVICE(&s->csih_dmac),
                                                            "srq", 0));
+        qdev_connect_gpio_out_named(DEVICE(&s->port), "rev", 0,
+                                    qdev_get_gpio_in_named(DEVICE(&s->csih_dmac),
+                                                           "rev", 0));
     }
 
     if (machine->kernel_filename) {

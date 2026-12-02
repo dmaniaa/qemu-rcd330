@@ -62,11 +62,13 @@ struct RH850F1LPortState {
     MemoryRegion mmio;
     qemu_irq intp9_irq;
     qemu_irq srq_out;
+    qemu_irq rev_out;
 
     uint16_t regs[RH850_F1L_PORT_SIZE / 2];
     uint16_t input_mask[RH850_F1L_PORT_GROUPS];
     uint16_t input_val[RH850_F1L_PORT_GROUPS];
     bool last_srq_level;
+    bool last_rev_level;
     bool last_cs_level;
 };
 

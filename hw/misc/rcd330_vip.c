@@ -26,6 +26,7 @@
 #include "hw/misc/rcd330_alps_bt.h"
 #include "hw/misc/rcd330_vip_bridge.h"
 #include "hw/ssi/ssi.h"
+#include "migration/vmstate.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 
@@ -1735,6 +1736,25 @@ static void vip_bridge_send_raw(Rcd330VipState *s, uint8_t type, uint8_t flags,
     qemu_chr_fe_write_all(&s->bridge_chr, frame, sizeof(hdr) + len);
 }
 
+static void vip_bridge_send_can_rx(Rcd330VipState *s, uint32_t can_id,
+                                   const uint8_t *data, uint8_t dlc)
+{
+    uint8_t pkt[5 + 8];
+
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+        return;
+    }
+    if (dlc > 8) {
+        dlc = 8;
+    }
+    stl_le_p(pkt, can_id & 0x1fffffffu);
+    pkt[4] = dlc;
+    if (dlc > 0 && data) {
+        memcpy(pkt + 5, data, dlc);
+    }
+    vip_bridge_send_raw(s, VIP_BRIDGE_CAN_RX, 0, pkt, (uint16_t)(5 + dlc));
+}
+
 static void vip_bridge_enqueue_rx_frame(Rcd330VipState *s,
                                         const uint8_t *buf, uint16_t len)
 {
@@ -2402,31 +2422,54 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             s->pwr_off = 0;
         }
         s->ign_state = (uint8_t)a;
-        vip_send_power_state(s);
+        if (s->bridge_enabled) {
+            uint8_t zas = (uint8_t)(((s->ign_state >= 1) ? 0x01u : 0u) |
+                                    ((s->ign_state >= 2) ? 0x02u : 0u));
+            vip_bridge_send_can_rx(s, 0x575, &zas, 1);
+        } else {
+            vip_send_power_state(s);
+        }
         vip_notify_host(s, "OK IGN\n");
     } else if (sscanf(line, "REV %d", &a) == 1) {
         s->rev_gear = (uint8_t)(a ? 1 : 0);
-        qemu_set_irq(s->rev_gpio_irq, s->rev_gear ? 0 : 1);
-        vip_send_car_status(s);
-        vip_send_bem_car_info(s);
-        if (s->rev_gear) {
-            if (vip_is_rvc_coded(s)) {
-                /* mode=4 opens VCameraPopupPage (0xdf / popup 0x0e) directly without analog CVBS lock wait */
-                vip_send_popup_ack(s, 4, 1);
-            } else if (vip_is_ops_enabled(s)) {
-                vip_send_popup_ack(s, 1, 0);
-            }
+        if (s->bridge_enabled) {
+            uint8_t bsg[2] = { (uint8_t)(s->rev_gear ? 0x20u : 0x00u), 0x00u };
+            vip_bridge_send_can_rx(s, 0x470, bsg, sizeof(bsg));
         } else {
-            vip_send_popup_ack(s, 0, 0);
+            qemu_set_irq(s->rev_gpio_irq, s->rev_gear ? 0 : 1);
+            vip_send_car_status(s);
+            vip_send_bem_car_info(s);
+            if (s->rev_gear) {
+                if (vip_is_rvc_coded(s)) {
+                    /* mode=4 opens VCameraPopupPage (0xdf / popup 0x0e) directly without analog CVBS lock wait */
+                    vip_send_popup_ack(s, 4, 1);
+                } else if (vip_is_ops_enabled(s)) {
+                    vip_send_popup_ack(s, 1, 0);
+                }
+            } else {
+                vip_send_popup_ack(s, 0, 0);
+            }
         }
         vip_notify_host(s, "OK REV\n");
     } else if (sscanf(line, "SPEED %d", &a) == 1) {
         s->speed_kmh = (uint16_t)a;
-        vip_send_speed_rpm(s);
+        if (s->bridge_enabled) {
+            uint16_t raw = (uint16_t)(s->speed_kmh * 100u);
+            uint8_t spd[7] = { 0, (uint8_t)(raw & 0xff), (uint8_t)(raw >> 8), 0, 0, 0, 0 };
+            vip_bridge_send_can_rx(s, 0x359, spd, sizeof(spd));
+        } else {
+            vip_send_speed_rpm(s);
+        }
         vip_notify_host(s, "OK SPEED\n");
     } else if (sscanf(line, "RPM %d", &a) == 1) {
         s->rpm = (uint16_t)a;
-        vip_send_speed_rpm(s);
+        if (s->bridge_enabled) {
+            uint16_t raw = (uint16_t)(s->rpm * 4u);
+            uint8_t rpm[5] = { 0, 0, (uint8_t)(raw & 0xff), (uint8_t)(raw >> 8), 0 };
+            vip_bridge_send_can_rx(s, 0x35b, rpm, sizeof(rpm));
+        } else {
+            vip_send_speed_rpm(s);
+        }
         vip_notify_host(s, "OK RPM\n");
     } else if (sscanf(line, "FUEL %d", &a) == 1) {
         /* Accepted for backwards compatibility; IPCL(0x06, 0x04) is [CL_S, CL_15, CL_58], not fuel */
@@ -2447,87 +2490,136 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             s->cl_58d = (uint8_t)a;
             s->cl_58s = (uint8_t)a;
         }
-        vip_send_clamp_state(s);
-        vip_send_car_status(s);
+        if (s->bridge_enabled) {
+            uint8_t dim[3] = { s->cl_58s, s->cl_58d, s->light_sensor };
+            vip_bridge_send_can_rx(s, 0x635, dim, sizeof(dim));
+        } else {
+            vip_send_clamp_state(s);
+            vip_send_car_status(s);
+        }
         vip_notify_host(s, "OK CL58\n");
     } else if (sscanf(line, "CL58D %d", &a) == 1) {
         if (a < 0) a = 0;
         if (a > 100) a = 100;
         s->cl_58d = (uint8_t)a;
         s->cl_58 = (s->cl_58d > 0 || s->cl_58s > 0) ? 1 : 0;
-        vip_send_clamp_state(s);
-        vip_send_car_status(s);
+        if (s->bridge_enabled) {
+            uint8_t dim[3] = { s->cl_58s, s->cl_58d, s->light_sensor };
+            vip_bridge_send_can_rx(s, 0x635, dim, sizeof(dim));
+        } else {
+            vip_send_clamp_state(s);
+            vip_send_car_status(s);
+        }
         vip_notify_host(s, "OK CL58D\n");
     } else if (sscanf(line, "CL58S %d", &a) == 1) {
         if (a < 0) a = 0;
         if (a > 100) a = 100;
         s->cl_58s = (uint8_t)a;
         s->cl_58 = (s->cl_58d > 0 || s->cl_58s > 0) ? 1 : 0;
-        vip_send_clamp_state(s);
-        vip_send_car_status(s);
+        if (s->bridge_enabled) {
+            uint8_t dim[3] = { s->cl_58s, s->cl_58d, s->light_sensor };
+            vip_bridge_send_can_rx(s, 0x635, dim, sizeof(dim));
+        } else {
+            vip_send_clamp_state(s);
+            vip_send_car_status(s);
+        }
         vip_notify_host(s, "OK CL58S\n");
     } else if (sscanf(line, "LIGHT %d", &a) == 1) {
         if (a < 0) a = 0;
         if (a > 255) a = 255;
         s->light_sensor = (uint8_t)a;
-        vip_send_car_status(s);
+        if (s->bridge_enabled) {
+            uint8_t dim[3] = { s->cl_58s, s->cl_58d, s->light_sensor };
+            vip_bridge_send_can_rx(s, 0x635, dim, sizeof(dim));
+        } else {
+            vip_send_car_status(s);
+        }
         vip_notify_host(s, "OK LIGHT\n");
     } else if (sscanf(line, "BATT %d", &a) == 1) {
         if (a < 60) a = 60;
         if (a > 160) a = 160;
         s->batt_dv = (uint16_t)a;
-        vip_send_battery_voltage(s);
-        uint16_t batt_cv = (uint16_t)(s->batt_dv * 10u);
-        uint8_t pa_batt[6] = {
-            0x04,
-            vip_batt_hw_state(s->batt_dv),
-            (uint8_t)((batt_cv >> 8) & 0xff),
-            (uint8_t)(batt_cv & 0xff),
-            0x00,
-            0x00,
-        };
-        vip_enqueue_ipcl(s, 0x01, 0x03, pa_batt, sizeof(pa_batt));
-        vip_send_bem_car_info(s);
+        if (!s->bridge_enabled) {
+            vip_send_battery_voltage(s);
+            uint16_t batt_cv = (uint16_t)(s->batt_dv * 10u);
+            uint8_t pa_batt[6] = {
+                0x04,
+                vip_batt_hw_state(s->batt_dv),
+                (uint8_t)((batt_cv >> 8) & 0xff),
+                (uint8_t)(batt_cv & 0xff),
+                0x00,
+                0x00,
+            };
+            vip_enqueue_ipcl(s, 0x01, 0x03, pa_batt, sizeof(pa_batt));
+            vip_send_bem_car_info(s);
+        }
         vip_notify_host(s, "OK BATT\n");
     } else if (sscanf(line, "TEMP %d", &a) == 1) {
         if (a < -49) a = -49;
         if (a > 77) a = 77;
         s->ext_temp_c = (int8_t)a;
-        vip_send_car_status(s);
+        if (s->bridge_enabled) {
+            uint8_t kombi[8] = { 0, (uint8_t)((s->ext_temp_c + 50) * 2), 0, 0, 0, 0, 0, 0 };
+            vip_bridge_send_can_rx(s, 0x527, kombi, sizeof(kombi));
+        } else {
+            vip_send_car_status(s);
+        }
         vip_notify_host(s, "OK TEMP\n");
     } else if (sscanf(line, "LANG %d %d", &a, &b) == 2) {
         s->can_lang_valid = a ? 1 : 0;
         s->can_lang_code = (uint8_t)(b & 0xff);
-        vip_send_bem_car_info(s);
+        if (!s->bridge_enabled) {
+            vip_send_bem_car_info(s);
+        }
         vip_notify_host(s, "OK LANG\n");
     } else if (sscanf(line, "DOORS %d", &a) == 1) {
         s->doors_mask = (uint8_t)a;
-        /* IPCL(0x06, 0x0c) -> VMF(0xa2, 0x09): [4, fl, fr, rl, rr, trunk, hood] */
-        uint8_t pl[7] = {
-            4,
-            (uint8_t)((s->doors_mask & 1) ? 1 : 0),
-            (uint8_t)((s->doors_mask & 2) ? 1 : 0),
-            (uint8_t)((s->doors_mask & 4) ? 1 : 0),
-            (uint8_t)((s->doors_mask & 8) ? 1 : 0),
-            (uint8_t)((s->doors_mask & 16) ? 1 : 0),
-            (uint8_t)((s->doors_mask & 32) ? 1 : 0),
-        };
-        vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
-        vip_send_bem_car_info(s);
+        if (s->bridge_enabled) {
+            uint8_t doors[7] = {
+                0,
+                (uint8_t)(s->doors_mask & 0x0fu),
+                (uint8_t)((s->doors_mask >> 4) & 0x0fu),
+                0, 0, 0, 0,
+            };
+            vip_bridge_send_can_rx(s, 0x651, doors, sizeof(doors));
+        } else {
+            /* IPCL(0x06, 0x0c) -> VMF(0xa2, 0x09): [4, fl, fr, rl, rr, trunk, hood] */
+            uint8_t pl[7] = {
+                4,
+                (uint8_t)((s->doors_mask & 1) ? 1 : 0),
+                (uint8_t)((s->doors_mask & 2) ? 1 : 0),
+                (uint8_t)((s->doors_mask & 4) ? 1 : 0),
+                (uint8_t)((s->doors_mask & 8) ? 1 : 0),
+                (uint8_t)((s->doors_mask & 16) ? 1 : 0),
+                (uint8_t)((s->doors_mask & 32) ? 1 : 0),
+            };
+            vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+            vip_send_bem_car_info(s);
+        }
         vip_notify_host(s, "OK DOORS\n");
     } else if (sscanf(line, "HANDBRAKE %d", &a) == 1) {
         s->handbrake = (uint8_t)(a ? 1 : 0);
-        /* IPCL(0x06, 0x03) -> VMF(0xA2, 0x02): park-brake / handbrake flag (vipImage.bin 0x2d6e4) */
-        uint8_t pl[2] = { s->handbrake, 0 };
-        vip_enqueue_ipcl(s, 0x06, 0x03, pl, sizeof(pl));
+        if (s->bridge_enabled) {
+            uint8_t hb[8] = { 0, 0, (uint8_t)(s->handbrake ? 0x80u : 0x00u), 0, 0, 0, 0, 0 };
+            vip_bridge_send_can_rx(s, 0x497, hb, sizeof(hb));
+        } else {
+            /* IPCL(0x06, 0x03) -> VMF(0xA2, 0x02): park-brake / handbrake flag (vipImage.bin 0x2d6e4) */
+            uint8_t pl[2] = { s->handbrake, 0 };
+            vip_enqueue_ipcl(s, 0x06, 0x03, pl, sizeof(pl));
+        }
         vip_notify_host(s, "OK HANDBRAKE\n");
     } else if (sscanf(line, "LIGHTS %d", &a) == 1) {
         /* Deprecated alias for HANDBRAKE (IPCL 0x06:0x03 is park-brake / handbrake) */
         s->lights_mask = (uint8_t)a;
         s->handbrake = (uint8_t)(a ? 1 : 0);
-        /* IPCL(0x06, 0x03) -> VMF(0xa2, 0x02) */
-        uint8_t pl[2] = { s->lights_mask, 0 };
-        vip_enqueue_ipcl(s, 0x06, 0x03, pl, sizeof(pl));
+        if (s->bridge_enabled) {
+            uint8_t hb[8] = { 0, 0, (uint8_t)(s->handbrake ? 0x80u : 0x00u), 0, 0, 0, 0, 0 };
+            vip_bridge_send_can_rx(s, 0x497, hb, sizeof(hb));
+        } else {
+            /* IPCL(0x06, 0x03) -> VMF(0xa2, 0x02) */
+            uint8_t pl[2] = { s->lights_mask, 0 };
+            vip_enqueue_ipcl(s, 0x06, 0x03, pl, sizeof(pl));
+        }
         vip_notify_host(s, "OK LIGHTS\n");
     } else if (sscanf(line, "OPS_CFG %d %d %d %d", &a, &b, &c, &d) == 4) {
         s->ops_sensors[0] = (uint8_t)(a & 0xff);
@@ -2738,6 +2830,31 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             }
         } else {
             vip_notify_host(s, "ERR HOSTCMD\n");
+        }
+    } else if (!strncmp(line, "CAN ", 4)) {
+        unsigned int can_id = 0;
+        int consumed = 0;
+        if (sscanf(line + 4, "%x%n", &can_id, &consumed) == 1 &&
+            can_id <= 0x1fffffffu &&
+            (line[4 + consumed] == '\0' ||
+             line[4 + consumed] == ' ' ||
+             line[4 + consumed] == '\t')) {
+            uint8_t data[8];
+            int dlc = 0;
+            if (vip_parse_hex_frame_bytes(line + 4 + consumed, data,
+                                          (int)sizeof(data), &dlc)) {
+                if (s->bridge_enabled) {
+                    vip_bridge_send_can_rx(s, (uint32_t)can_id, data,
+                                           (uint8_t)dlc);
+                    vip_notify_host(s, "OK CAN\n");
+                } else {
+                    vip_notify_host(s, "ERR CAN bridge not attached\n");
+                }
+            } else {
+                vip_notify_host(s, "ERR CAN\n");
+            }
+        } else {
+            vip_notify_host(s, "ERR CAN\n");
         }
     } else if (!strncmp(line, "RAW ", 4)) {
         unsigned int grp = 0, sub = 0;
@@ -3094,6 +3211,116 @@ static void vip_reset_exit(Object *obj, ResetType type)
     qemu_irq_raise(s->rev_gpio_irq);
 }
 
+static int vip_post_load(void *opaque, int version_id)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+
+    if (s->q_head < 0 || s->q_head >= VIP_QUEUE_CAP) {
+        s->q_head = 0;
+    }
+    if (s->q_tail < 0 || s->q_tail >= VIP_QUEUE_CAP) {
+        s->q_tail = 0;
+    }
+    if (s->q_count < 0 || s->q_count > VIP_QUEUE_CAP) {
+        s->q_count = 0;
+    }
+    if (s->bridge_tx_head < 0 || s->bridge_tx_head >= VIP_QUEUE_CAP) {
+        s->bridge_tx_head = 0;
+    }
+    if (s->bridge_tx_tail < 0 || s->bridge_tx_tail >= VIP_QUEUE_CAP) {
+        s->bridge_tx_tail = 0;
+    }
+    if (s->bridge_tx_count < 0 || s->bridge_tx_count > VIP_QUEUE_CAP) {
+        s->bridge_tx_count = 0;
+    }
+    if (s->mmio_tx_len > IPCL_MAX_FRAME) {
+        s->mmio_tx_len = 0;
+    }
+    if (s->mmio_rx_len > IPCL_MAX_FRAME) {
+        s->mmio_rx_len = 0;
+    }
+    if (s->mmio_rx_pos > s->mmio_rx_len) {
+        s->mmio_rx_pos = s->mmio_rx_len;
+    }
+    s->cmd_len = 0;
+    s->cmd_overflow = false;
+    s->bridge_rx_len = 0;
+    s->bridge_state = BRIDGE_ST_IDLE;
+    s->bridge_tx_inflight = false;
+    return 0;
+}
+
+static const VMStateDescription vmstate_ipcl_frame = {
+    .name = TYPE_RCD330_VIP "/ipcl-frame",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(data, IpclFrame, IPCL_MAX_FRAME),
+        VMSTATE_UINT16(len, IpclFrame),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_rcd330_vip = {
+    .name = TYPE_RCD330_VIP,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = vip_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_SSI_PERIPHERAL(parent_obj, Rcd330VipState),
+        VMSTATE_BOOL(knob_a_level, Rcd330VipState),
+        VMSTATE_BOOL(srq_low, Rcd330VipState),
+        VMSTATE_INT32(knob_pending_steps, Rcd330VipState),
+        VMSTATE_UINT16(held_keys_mask, Rcd330VipState),
+        VMSTATE_BOOL(cs_active, Rcd330VipState),
+        VMSTATE_UINT16(hdr_idx, Rcd330VipState),
+        VMSTATE_UINT8_ARRAY(hdr_rx, Rcd330VipState, 2),
+        VMSTATE_UINT8_ARRAY(hdr_tx, Rcd330VipState, 2),
+        VMSTATE_UINT16(data_idx, Rcd330VipState),
+        VMSTATE_UINT16(host_tx_len, Rcd330VipState),
+        VMSTATE_UINT16(vip_tx_len, Rcd330VipState),
+        VMSTATE_UINT8_ARRAY(host_rx_buf, Rcd330VipState, IPCL_MAX_FRAME),
+        VMSTATE_UINT8_ARRAY(vip_tx_buf, Rcd330VipState, IPCL_MAX_FRAME),
+        VMSTATE_STRUCT_ARRAY(queue, Rcd330VipState, VIP_QUEUE_CAP, 1,
+                             vmstate_ipcl_frame, IpclFrame),
+        VMSTATE_INT32(q_head, Rcd330VipState),
+        VMSTATE_INT32(q_tail, Rcd330VipState),
+        VMSTATE_INT32(q_count, Rcd330VipState),
+        VMSTATE_BOOL(startup_synced, Rcd330VipState),
+        VMSTATE_UINT8(ign_state, Rcd330VipState),
+        VMSTATE_UINT8(pwr_off, Rcd330VipState),
+        VMSTATE_UINT8(cl_58, Rcd330VipState),
+        VMSTATE_UINT8(cl_58d, Rcd330VipState),
+        VMSTATE_UINT8(cl_58s, Rcd330VipState),
+        VMSTATE_UINT8(light_sensor, Rcd330VipState),
+        VMSTATE_UINT16(batt_dv, Rcd330VipState),
+        VMSTATE_UINT8(rev_gear, Rcd330VipState),
+        VMSTATE_UINT16(speed_kmh, Rcd330VipState),
+        VMSTATE_UINT16(rpm, Rcd330VipState),
+        VMSTATE_UINT8(fuel_pct, Rcd330VipState),
+        VMSTATE_INT8(ext_temp_c, Rcd330VipState),
+        VMSTATE_UINT8(doors_mask, Rcd330VipState),
+        VMSTATE_UINT8(handbrake, Rcd330VipState),
+        VMSTATE_UINT8(vol_level, Rcd330VipState),
+        VMSTATE_UINT8(muted, Rcd330VipState),
+        VMSTATE_UINT8_ARRAY(coding, Rcd330VipState, 25),
+        VMSTATE_UINT8(coding_len, Rcd330VipState),
+        VMSTATE_UINT8_ARRAY(pss_warm_ram, Rcd330VipState, 512),
+        VMSTATE_UINT8_ARRAY(mmio_tx_buf, Rcd330VipState, IPCL_MAX_FRAME),
+        VMSTATE_UINT16(mmio_tx_len, Rcd330VipState),
+        VMSTATE_UINT8_ARRAY(mmio_rx_buf, Rcd330VipState, IPCL_MAX_FRAME),
+        VMSTATE_UINT16(mmio_rx_len, Rcd330VipState),
+        VMSTATE_UINT16(mmio_rx_pos, Rcd330VipState),
+        VMSTATE_BOOL(bridge_srq_low, Rcd330VipState),
+        VMSTATE_STRUCT_ARRAY(bridge_tx_q, Rcd330VipState, VIP_QUEUE_CAP, 1,
+                             vmstate_ipcl_frame, IpclFrame),
+        VMSTATE_INT32(bridge_tx_head, Rcd330VipState),
+        VMSTATE_INT32(bridge_tx_tail, Rcd330VipState),
+        VMSTATE_INT32(bridge_tx_count, Rcd330VipState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const Property vip_properties[] = {
     DEFINE_PROP_CHR("chardev", Rcd330VipState, chr),
     DEFINE_PROP_CHR("bridge-chr", Rcd330VipState, bridge_chr),
@@ -3120,6 +3347,7 @@ static void vip_class_init(ObjectClass *klass, const void *data)
 
     rc->phases.hold = vip_reset_hold;
     rc->phases.exit = vip_reset_exit;
+    dc->vmsd = &vmstate_rcd330_vip;
     device_class_set_props(dc, vip_properties);
     dc->desc = "VW RCD 330 Renesas RH850 VIP MCU (SPI IPCL + CAN/Buttons)";
 }

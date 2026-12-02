@@ -317,6 +317,23 @@ static void ostm_init(Object *obj)
     timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, ostm_timer_cb, s);
 }
 
+static bool ostm_emu_needed(void *opaque)
+{
+    RenesasOSTMState *s = opaque;
+    return s->emu != 0;
+}
+
+static const VMStateDescription vmstate_ostm_emu = {
+    .name = TYPE_RENESAS_OSTM "/emu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ostm_emu_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(emu, RenesasOSTMState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_ostm = {
     .name = TYPE_RENESAS_OSTM,
     .version_id = 1,
@@ -333,6 +350,10 @@ static const VMStateDescription vmstate_ostm = {
         VMSTATE_INT64(base, RenesasOSTMState),
         VMSTATE_UINT8(tint_held, RenesasOSTMState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ostm_emu,
+        NULL
     }
 };
 
