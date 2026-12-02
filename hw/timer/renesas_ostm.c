@@ -9,6 +9,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/clock.h"
 #include "hw/core/qdev-clock.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/timer/renesas_ostm.h"
 #include "migration/vmstate.h"
 
@@ -20,6 +21,7 @@
 #define OSTM_TS         0x14
 #define OSTM_TT         0x18
 #define OSTM_CTL        0x20
+#define OSTM_EMU        0x24
 
 #define CTL_IE          0x80
 #define CTL_MD2         0x04
@@ -45,9 +47,14 @@ static uint64_t ostm_next(RenesasOSTMState *s)
     return (uint64_t)s->cnt + 1;
 }
 
+static bool ostm_irq_enabled(RenesasOSTMState *s)
+{
+    return !s->has_ie || (s->ctl & CTL_IE);
+}
+
 static void ostm_pulse(RenesasOSTMState *s)
 {
-    if (s->ctl & CTL_IE) {
+    if (ostm_irq_enabled(s)) {
         qemu_irq_pulse(s->tint);
     }
 }
@@ -55,7 +62,7 @@ static void ostm_pulse(RenesasOSTMState *s)
 static void ostm_hold(RenesasOSTMState *s, bool on)
 {
     s->tint_held = on;
-    qemu_set_irq(s->tint, on && (s->ctl & CTL_IE));
+    qemu_set_irq(s->tint, on && ostm_irq_enabled(s));
 }
 
 static void ostm_event(RenesasOSTMState *s)
@@ -184,6 +191,8 @@ static uint64_t ostm_read(void *opaque, hwaddr addr, unsigned size)
         return 0;
     case OSTM_CTL:
         return s->ctl;
+    case OSTM_EMU:
+        return s->emu;
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "renesas_ostm: read of reserved "
                       "offset 0x%" HWADDR_PRIx "\n", addr);
@@ -247,6 +256,9 @@ static void ostm_write(void *opaque, hwaddr addr, uint64_t val,
             s->cnt = (val & CTL_MD1) ? 0 : 0xffffffff;
         }
         s->ctl = val & CTL_MASK;
+        break;
+    case OSTM_EMU:
+        s->emu = val & 0x80;
         break;
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "renesas_ostm: write of reserved "
@@ -323,12 +335,17 @@ static const VMStateDescription vmstate_ostm = {
     }
 };
 
+static const Property ostm_properties[] = {
+    DEFINE_PROP_BOOL("has-ie", RenesasOSTMState, has_ie, true),
+};
+
 static void ostm_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
     dc->vmsd = &vmstate_ostm;
+    device_class_set_props(dc, ostm_properties);
     rc->phases.hold = ostm_reset_hold;
 }
 

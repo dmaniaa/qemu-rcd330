@@ -26,6 +26,7 @@
 #include "hw/intc/rh850_intc.h"
 #include "hw/misc/unimp.h"
 #include "hw/rh850/f1l_faci.h"
+#include "hw/rh850/f1l_periph.h"
 #include "hw/timer/renesas_ostm.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
@@ -63,6 +64,8 @@ struct RH850F1LMachineState {
     RH850INTCState intc;
     RenesasOSTMState ostm0;
     RH850F1LFaciState faci;
+    RH850F1LPortState port;
+    RH850F1LPeriphState periph;
     Clock *clk;
     char *dflash_file;
 
@@ -72,6 +75,7 @@ struct RH850F1LMachineState {
     MemoryRegion clk_mmio;
     MemoryRegion intc2_alias;
 
+    uint32_t cksc_awo_ctl[16];
     uint32_t cksc_ctl[64];
     uint32_t mosc_en;
     uint32_t pll_en;
@@ -90,6 +94,13 @@ static uint64_t rh850_f1l_clk_read(void *opaque, hwaddr addr, unsigned size)
     case 0x9004: /* PLLS: bit 2 = PLL locked */
         return s->pll_en ? 0x04 : 0x00;
     default:
+        if (addr >= 0x2000 && addr < 0x3000 &&
+            ((addr & 0xff) == 0x00 || (addr & 0xff) == 0x08)) {
+            unsigned idx = (addr - 0x2000) >> 8;
+            if (idx < ARRAY_SIZE(s->cksc_awo_ctl)) {
+                return s->cksc_awo_ctl[idx];
+            }
+        }
         if (addr >= 0xa000 && addr < 0xc000 &&
             ((addr & 0xff) == 0x00 || (addr & 0xff) == 0x08)) {
             unsigned idx = (addr - 0xa000) >> 8;
@@ -122,7 +133,12 @@ static void rh850_f1l_clk_write(void *opaque, hwaddr addr, uint64_t val,
         }
         break;
     default:
-        if (addr >= 0xa000 && addr < 0xc000 && (addr & 0xff) == 0x00) {
+        if (addr >= 0x2000 && addr < 0x3000 && (addr & 0xff) == 0x00) {
+            unsigned idx = (addr - 0x2000) >> 8;
+            if (idx < ARRAY_SIZE(s->cksc_awo_ctl)) {
+                s->cksc_awo_ctl[idx] = val;
+            }
+        } else if (addr >= 0xa000 && addr < 0xc000 && (addr & 0xff) == 0x00) {
             unsigned idx = (addr - 0xa000) >> 8;
             if (idx < ARRAY_SIZE(s->cksc_ctl)) {
                 s->cksc_ctl[idx] = val;
@@ -286,6 +302,7 @@ static void rh850_f1l_init(MachineState *machine)
     clock_set_hz(s->clk, RH850_F1L_CLK_HZ);
     object_initialize_child(OBJECT(machine), "ostm0", &s->ostm0,
                             TYPE_RENESAS_OSTM);
+    qdev_prop_set_bit(DEVICE(&s->ostm0), "has-ie", false);
     qdev_connect_clock_in(DEVICE(&s->ostm0), "clk", s->clk);
     ostm_sbd = SYS_BUS_DEVICE(&s->ostm0);
     sysbus_realize(ostm_sbd, &error_fatal);
@@ -293,6 +310,60 @@ static void rh850_f1l_init(MachineState *machine)
                                         sysbus_mmio_get_region(ostm_sbd, 0), 1);
     sysbus_connect_irq(ostm_sbd, 0,
                        qdev_get_gpio_in(DEVICE(&s->intc), RH850_F1L_OSTM0_IRQ));
+
+    /* PORT (0xFFC10000, INTP9 -> EIINT ch 141) */
+    {
+        SysBusDevice *port_sbd;
+        object_initialize_child(OBJECT(machine), "port", &s->port,
+                                TYPE_RH850_F1L_PORT);
+        port_sbd = SYS_BUS_DEVICE(&s->port);
+        sysbus_realize(port_sbd, &error_fatal);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_PORT_BASE,
+                                            sysbus_mmio_get_region(port_sbd, 0), 1);
+        sysbus_connect_irq(port_sbd, 0,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_INTP9_IRQ));
+    }
+
+    /* Minimal Board Peripherals (RSCAN0, RIIC0, ADCA0, TAU, WDTA0) */
+    {
+        SysBusDevice *periph_sbd;
+        object_initialize_child(OBJECT(machine), "periph", &s->periph,
+                                TYPE_RH850_F1L_PERIPH);
+        periph_sbd = SYS_BUS_DEVICE(&s->periph);
+        sysbus_realize(periph_sbd, &error_fatal);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_RSCAN0_BASE,
+                                            sysbus_mmio_get_region(periph_sbd, 0), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_RIIC0_BASE,
+                                            sysbus_mmio_get_region(periph_sbd, 1), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_ADCA0_BASE,
+                                            sysbus_mmio_get_region(periph_sbd, 2), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_TAUD0_BASE,
+                                            sysbus_mmio_get_region(periph_sbd, 3), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_TAUB0_BASE,
+                                            sysbus_mmio_get_region(periph_sbd, 4), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_TAUJ0_BASE,
+                                            sysbus_mmio_get_region(periph_sbd, 5), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_WDTA0_BASE,
+                                            sysbus_mmio_get_region(periph_sbd, 6), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_RLIN3_BASE,
+                                            sysbus_mmio_get_region(periph_sbd, 7), 1);
+        sysbus_connect_irq(periph_sbd, 0,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_RSCAN_RXF_IRQ));
+        sysbus_connect_irq(periph_sbd, 1,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_RIIC0_EE_IRQ));
+        sysbus_connect_irq(periph_sbd, 2,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_RIIC0_RI_IRQ));
+        sysbus_connect_irq(periph_sbd, 3,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_RIIC0_TI_IRQ));
+        sysbus_connect_irq(periph_sbd, 4,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_RIIC0_TE_IRQ));
+    }
 
     if (machine->kernel_filename) {
         rh850_f1l_load_image(machine->kernel_filename);

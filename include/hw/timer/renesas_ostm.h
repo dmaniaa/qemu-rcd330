@@ -31,6 +31,8 @@ struct RenesasOSTMState {
     uint8_t ctl;
     int64_t base;
     uint8_t tint_held;
+    bool has_ie;
+    uint8_t emu;
 };
 
 #endif
