@@ -25,6 +25,7 @@
 #include "hw/core/qdev-clock.h"
 #include "hw/intc/rh850_intc.h"
 #include "hw/misc/unimp.h"
+#include "hw/rh850/f1l_csih_dmac.h"
 #include "hw/rh850/f1l_faci.h"
 #include "hw/rh850/f1l_periph.h"
 #include "hw/timer/renesas_ostm.h"
@@ -66,6 +67,7 @@ struct RH850F1LMachineState {
     RH850F1LFaciState faci;
     RH850F1LPortState port;
     RH850F1LPeriphState periph;
+    RH850F1LCsihDmacState csih_dmac;
     Clock *clk;
     char *dflash_file;
 
@@ -363,6 +365,29 @@ static void rh850_f1l_init(MachineState *machine)
         sysbus_connect_irq(periph_sbd, 4,
                            qdev_get_gpio_in(DEVICE(&s->intc),
                                             RH850_F1L_RIIC0_TE_IRQ));
+    }
+
+    /* CSIH3 SPI Slave + DMAC + VipBridgeMsg socket bridge */
+    {
+        SysBusDevice *cd_sbd;
+        object_initialize_child(OBJECT(machine), "csih-dmac", &s->csih_dmac,
+                                TYPE_RH850_F1L_CSIH_DMAC);
+        cd_sbd = SYS_BUS_DEVICE(&s->csih_dmac);
+        sysbus_realize(cd_sbd, &error_fatal);
+        rh850_f1l_csih_dmac_set_targets(DEVICE(&s->csih_dmac),
+                                        DEVICE(&s->port),
+                                        DEVICE(&s->periph));
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_CSIH3_CTL_BASE,
+                                            sysbus_mmio_get_region(cd_sbd, 0), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_CSIH3_DATA_BASE,
+                                            sysbus_mmio_get_region(cd_sbd, 1), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_DMAC_BASE,
+                                            sysbus_mmio_get_region(cd_sbd, 2), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_DMAC_DTFR_BASE,
+                                            sysbus_mmio_get_region(cd_sbd, 3), 1);
+        qdev_connect_gpio_out_named(DEVICE(&s->port), "srq", 0,
+                                    qdev_get_gpio_in_named(DEVICE(&s->csih_dmac),
+                                                           "srq", 0));
     }
 
     if (machine->kernel_filename) {

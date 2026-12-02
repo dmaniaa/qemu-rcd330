@@ -4,7 +4,7 @@
 rh850_ss = ss.source_set()
 rh850_ss.add(when: 'CONFIG_RH850_U2C', if_true: files('u2c.c'))
 rh850_ss.add(when: 'CONFIG_RH850_U2X', if_true: files('u2x.c', 'u2b_intsel.c'))
-rh850_ss.add(when: 'CONFIG_RH850_F1L', if_true: files('f1l.c', 'f1l_faci.c', 'f1l_periph.c'))
+rh850_ss.add(when: 'CONFIG_RH850_F1L', if_true: files('f1l.c', 'f1l_faci.c', 'f1l_periph.c', 'f1l_csih_dmac.c'))
 rh850_ss.add(when: 'CONFIG_RH850_SYSCTL', if_true: files('u2c_sysctl.c'))
 
 hw_arch += {'rh850': rh850_ss}

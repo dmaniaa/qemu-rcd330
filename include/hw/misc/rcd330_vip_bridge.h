@@ -1,0 +1,31 @@
+/*
+ * Shared wire protocol for the dual-QEMU RCD 330 VIP bridge (ARM <-> RH850)
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_MISC_RCD330_VIP_BRIDGE_H
+#define HW_MISC_RCD330_VIP_BRIDGE_H
+
+#include "qemu/compiler.h"
+#include <stdint.h>
+
+#define VIP_BRIDGE_MAGIC        0x56495042u /* "VIPB" */
+#define VIP_BRIDGE_MAX_PAYLOAD  1024u
+
+enum VipBridgeType {
+    VIP_BRIDGE_SPI_REQ   = 1, /* ARM -> RH850: full-duplex CS burst (MOSI) */
+    VIP_BRIDGE_SPI_RESP  = 2, /* RH850 -> ARM: full-duplex CS burst (MISO) */
+    VIP_BRIDGE_GPIO_SRQ  = 3, /* RH850 -> ARM: payload[0] = P10_15 (0=active, 1=idle) */
+    VIP_BRIDGE_GPIO_REV  = 4, /* RH850 -> ARM: payload[0] = REV (0=rev, 1=fwd) */
+    VIP_BRIDGE_CAN_RX    = 5, /* Host/ARM -> RH850: LE u32 can_id + u8 dlc + data */
+};
+
+typedef struct QEMU_PACKED VipBridgeHdr {
+    uint32_t magic;   /* LE VIP_BRIDGE_MAGIC */
+    uint8_t  type;    /* enum VipBridgeType */
+    uint8_t  flags;
+    uint16_t len;     /* LE payload length (0..VIP_BRIDGE_MAX_PAYLOAD) */
+} VipBridgeHdr;
+
+#endif /* HW_MISC_RCD330_VIP_BRIDGE_H */
