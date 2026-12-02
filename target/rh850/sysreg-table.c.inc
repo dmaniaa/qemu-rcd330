@@ -94,7 +94,7 @@ static const RH850SysRegInfo rh850_g4kh_sysregs[] = {
       0 },
     { "ICDATH", 4, 19, 0x00000000u, 0xffffffffu, RH850_SR_SV,
       0 },
-    { "ICCTRL", 4, 24, 0x00000003u, 0x00000107u, RH850_SR_SV,
+    { "ICCTRL", 4, 24, 0x00000003u, 0x00000007u, RH850_SR_SV,
       0 },
     { "ICCFG", 4, 26, 0x00000882u, 0x00000000u, RH850_SR_SV,
       RH850_SRF_RO },

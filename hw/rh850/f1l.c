@@ -25,6 +25,7 @@
 #include "hw/core/qdev-clock.h"
 #include "hw/intc/rh850_intc.h"
 #include "hw/misc/unimp.h"
+#include "hw/rh850/f1l_faci.h"
 #include "hw/timer/renesas_ostm.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
@@ -61,7 +62,9 @@ struct RH850F1LMachineState {
     RH850CPU cpu;
     RH850INTCState intc;
     RenesasOSTMState ostm0;
+    RH850F1LFaciState faci;
     Clock *clk;
+    char *dflash_file;
 
     MemoryRegion cflash;
     MemoryRegion ram;
@@ -222,6 +225,32 @@ static void rh850_f1l_init(MachineState *machine)
     memory_region_add_subregion_overlap(sysmem, RH850_F1L_DFLASH_BASE,
                                         &s->dflash, 1);
 
+    /* FACI DataFlash controller (0xFFA10000, 0xFFA12000, 0xFFA20000, 0xFFA00000) */
+    {
+        SysBusDevice *faci_sbd;
+        object_initialize_child(OBJECT(machine), "faci", &s->faci,
+                                TYPE_RH850_F1L_FACI);
+        faci_sbd = SYS_BUS_DEVICE(&s->faci);
+        sysbus_realize(faci_sbd, &error_fatal);
+        rh850_f1l_faci_set_dflash(DEVICE(&s->faci),
+                                  memory_region_get_ram_ptr(&s->dflash),
+                                  RH850_F1L_DFLASH_SIZE, s->dflash_file);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_FACI_CTRL_BASE,
+                                            sysbus_mmio_get_region(faci_sbd, 0), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_FACI_FCURAM_BASE,
+                                            sysbus_mmio_get_region(faci_sbd, 1), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_FACI_CMD_BASE,
+                                            sysbus_mmio_get_region(faci_sbd, 2), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_FACI_ECC_BASE,
+                                            sysbus_mmio_get_region(faci_sbd, 3), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_FACI_BFL_BASE,
+                                            sysbus_mmio_get_region(faci_sbd, 4), 1);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_BFLASH_BASE,
+                                            sysbus_mmio_get_region(faci_sbd, 5), 2);
+        memory_region_add_subregion_overlap(sysmem, RH850_F1L_FACI_PRD_BASE,
+                                            sysbus_mmio_get_region(faci_sbd, 6), 1);
+    }
+
     /* Clock / Reset / Standby minimal stub (0xFFF80000..0xFFF8BFFF) */
     memory_region_init_io(&s->clk_mmio, NULL, &rh850_f1l_clk_ops, s,
                           "rh850-f1l.clk", RH850_F1L_CLK_SIZE);
@@ -270,6 +299,19 @@ static void rh850_f1l_init(MachineState *machine)
     }
 }
 
+static char *rh850_f1l_get_dflash_file(Object *obj, Error **errp)
+{
+    return g_strdup(RH850_F1L_MACHINE(obj)->dflash_file);
+}
+
+static void rh850_f1l_set_dflash_file(Object *obj, const char *value,
+                                      Error **errp)
+{
+    RH850F1LMachineState *s = RH850_F1L_MACHINE(obj);
+    g_free(s->dflash_file);
+    s->dflash_file = g_strdup(value);
+}
+
 static void rh850_f1l_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -282,6 +324,12 @@ static void rh850_f1l_class_init(ObjectClass *oc, const void *data)
     mc->init = rh850_f1l_init;
     mc->default_cpu_type = TYPE_RH850_G4KH_CPU;
     mc->valid_cpu_types = valid_cpu_types;
+
+    object_class_property_add_str(oc, "dflash-file",
+                                  rh850_f1l_get_dflash_file,
+                                  rh850_f1l_set_dflash_file);
+    object_class_property_set_description(oc, "dflash-file",
+                                          "Optional 32 KiB DataFlash backing file");
 }
 
 static const TypeInfo rh850_f1l_types[] = {
