@@ -220,9 +220,9 @@ static int rh850_intc_decode(RH850INTCState *s, hwaddr addr, bool intc2,
     if (!intc2 && (addr & ~3) == INTC1_FIBD) {
         return R_RO0;
     }
-    if (intc2 && addr >= INTC2_IMR + 4 &&
-        addr < INTC2_IMR + 4 * DIV_ROUND_UP(s->nch, 32)) {
-        *idx = (addr - INTC2_IMR) / 4;
+    if (intc2 && addr >= s->intc2_imr_offset + 4 &&
+        addr < s->intc2_imr_offset + 4 * DIV_ROUND_UP(s->nch, 32)) {
+        *idx = (addr - s->intc2_imr_offset) / 4;
         return R_IMR;
     }
     return R_NONE;
@@ -515,6 +515,8 @@ static const Property rh850_intc_properties[] = {
     DEFINE_PROP_UINT32("num-channels", RH850INTCState, nch, RH850_INTC_NCH),
     DEFINE_PROP_UINT8("prio-bits", RH850INTCState, prio_bits, 4),
     DEFINE_PROP_BOOL("u2c-level-table", RH850INTCState, u2c_level_table, true),
+    DEFINE_PROP_UINT32("intc2-imr-offset", RH850INTCState, intc2_imr_offset,
+                       INTC2_IMR),
     DEFINE_PROP_ARRAY("level-ranges", RH850INTCState, nlevel_ranges,
                       level_ranges, qdev_prop_uint32, uint32_t),
 };

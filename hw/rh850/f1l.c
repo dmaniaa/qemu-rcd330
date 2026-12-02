@@ -233,6 +233,7 @@ static void rh850_f1l_init(MachineState *machine)
     qdev_prop_set_uint32(DEVICE(&s->intc), "num-channels", RH850_F1L_INTC_NCH);
     qdev_prop_set_uint8(DEVICE(&s->intc), "prio-bits", 4);
     qdev_prop_set_bit(DEVICE(&s->intc), "u2c-level-table", false);
+    qdev_prop_set_uint32(DEVICE(&s->intc), "intc2-imr-offset", 0x400);
     intc_sbd = SYS_BUS_DEVICE(&s->intc);
     sysbus_realize(intc_sbd, &error_fatal);
     memory_region_add_subregion_overlap(sysmem, RH850_F1L_INTC1_BASE,
