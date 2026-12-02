@@ -56,20 +56,38 @@ static RH850F1LDmacCh *dmac_find_active(RH850F1LCsihDmacState *s, uint16_t dtfr)
     return NULL;
 }
 
-static void bridge_handle_spi_req(RH850F1LCsihDmacState *s,
+static void bridge_handle_spi_req(RH850F1LCsihDmacState *s, uint8_t flags,
                                   const uint8_t *mosi, uint16_t len)
 {
     uint8_t miso[VIP_BRIDGE_MAX_PAYLOAD];
     RH850F1LDmacCh *tx_ch = dmac_find_active(s, DTFR_CSIH3_TX);
     RH850F1LDmacCh *rx_ch = dmac_find_active(s, DTFR_CSIH3_RX);
+    uint16_t burst_len = len;
     uint16_t i;
+
+    if ((flags & VIP_BRIDGE_FLAG_AUTO_LEN) && s->tx_byte0_valid) {
+        uint8_t b1 = 0;
+        if (tx_ch && (tx_ch->dcen & 1u) && tx_ch->dtc > 0) {
+            address_space_read(&address_space_memory, tx_ch->dsa,
+                               MEMTXATTRS_UNSPECIFIED, &b1, 1);
+        }
+        uint16_t vip_len = ((uint16_t)s->tx_byte0 << 8) | b1;
+        if (vip_len >= 2 && vip_len <= VIP_BRIDGE_MAX_PAYLOAD &&
+            vip_len > burst_len) {
+            burst_len = vip_len;
+        }
+    }
+    if (burst_len > VIP_BRIDGE_MAX_PAYLOAD) {
+        burst_len = VIP_BRIDGE_MAX_PAYLOAD;
+    }
 
     /* Assert SPI CS LOW (P10_14 = 0) */
     if (s->port) {
         rh850_f1l_port_set_input(s->port, 10, 14, false);
     }
 
-    for (i = 0; i < len; i++) {
+    for (i = 0; i < burst_len; i++) {
+        uint8_t in_b = (i < len) ? mosi[i] : 0x00;
         uint8_t out_b = 0x00;
 
         /* MISO byte: byte 0 comes from primed CSIH3TX0H, rest from DMAC TX */
@@ -88,10 +106,10 @@ static void bridge_handle_spi_req(RH850F1LCsihDmacState *s,
         miso[i] = out_b;
 
         /* MOSI byte: store in CSIH3RX0H and drain via DMAC RX */
-        s->rx0h = mosi[i];
+        s->rx0h = in_b;
         if (rx_ch && (rx_ch->dcen & 1u) && rx_ch->dtc > 0) {
             address_space_write(&address_space_memory, rx_ch->dda,
-                                MEMTXATTRS_UNSPECIFIED, &mosi[i], 1);
+                                MEMTXATTRS_UNSPECIFIED, &in_b, 1);
             rx_ch->dda++;
             rx_ch->dtc--;
             if (rx_ch->dtc == 0) {
@@ -105,7 +123,7 @@ static void bridge_handle_spi_req(RH850F1LCsihDmacState *s,
         rh850_f1l_port_set_input(s->port, 10, 14, true);
     }
 
-    bridge_send(s, VIP_BRIDGE_SPI_RESP, 0, miso, len);
+    bridge_send(s, VIP_BRIDGE_SPI_RESP, 0, miso, burst_len);
 }
 
 static void bridge_handle_can_rx(RH850F1LCsihDmacState *s,
@@ -149,6 +167,7 @@ static void bridge_chr_read(void *opaque, const uint8_t *buf, int size)
     while (s->rx_len >= sizeof(VipBridgeHdr)) {
         uint32_t magic = ldl_le_p(s->rx_buf);
         uint8_t mtype = s->rx_buf[4];
+        uint8_t flags = s->rx_buf[5];
         uint16_t plen = lduw_le_p(s->rx_buf + 6);
         size_t frame_len;
 
@@ -169,7 +188,7 @@ static void bridge_chr_read(void *opaque, const uint8_t *buf, int size)
         const uint8_t *payload = s->rx_buf + sizeof(VipBridgeHdr);
         switch (mtype) {
         case VIP_BRIDGE_SPI_REQ:
-            bridge_handle_spi_req(s, payload, plen);
+            bridge_handle_spi_req(s, flags, payload, plen);
             break;
         case VIP_BRIDGE_CAN_RX:
             bridge_handle_can_rx(s, payload, plen);

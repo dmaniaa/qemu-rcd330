@@ -13,6 +13,8 @@
 #define VIP_BRIDGE_MAGIC        0x56495042u /* "VIPB" */
 #define VIP_BRIDGE_MAX_PAYLOAD  1024u
 
+#define VIP_BRIDGE_FLAG_AUTO_LEN 0x01u /* Expand SPI burst to max(len, vip_hdr_len) */
+
 enum VipBridgeType {
     VIP_BRIDGE_SPI_REQ   = 1, /* ARM -> RH850: full-duplex CS burst (MOSI) */
     VIP_BRIDGE_SPI_RESP  = 2, /* RH850 -> ARM: full-duplex CS burst (MISO) */

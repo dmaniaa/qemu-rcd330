@@ -13,7 +13,10 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "qemu/cutils.h"
+#include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "chardev/char-fe.h"
 #include "system/memory.h"
 #include "system/runstate.h"
@@ -21,6 +24,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/misc/rcd330_alps_bt.h"
+#include "hw/misc/rcd330_vip_bridge.h"
 #include "hw/ssi/ssi.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -187,6 +191,24 @@ struct Rcd330VipState {
 
     /* Attached virtual ALPS C210 Bluetooth UART5 backend */
     Chardev *alps_bt;
+
+    /* Optional RH850 co-simulation socket bridge (bridge-chr property) */
+    CharFrontend bridge_chr;
+    bool bridge_enabled;
+    bool bridge_srq_low;
+    bool bridge_need_ack;
+    bool bridge_in_exchange;
+    bool bridge_resp_ready;
+    QEMUBH *bridge_ack_bh;
+    uint8_t bridge_rx_accum[sizeof(VipBridgeHdr) + VIP_BRIDGE_MAX_PAYLOAD];
+    size_t bridge_rx_len;
+    uint8_t bridge_resp_buf[VIP_BRIDGE_MAX_PAYLOAD];
+    uint16_t bridge_resp_len;
+    uint8_t bridge_miso[VIP_BRIDGE_MAX_PAYLOAD];
+    uint16_t bridge_miso_len;
+    uint16_t bridge_miso_pos;
+    uint8_t bridge_mosi[VIP_BRIDGE_MAX_PAYLOAD];
+    uint16_t bridge_mosi_len;
 };
 
 MemoryRegion *rcd330_vip_mmio(DeviceState *dev);
@@ -1676,10 +1698,311 @@ static void vip_handle_host_frame(Rcd330VipState *s, const uint8_t *buf,
     }
 }
 
+/* =========================================================================
+ * RH850 Co-Simulation Socket Bridge (VipBridgeMsg)
+ * ========================================================================= */
+
+static void vip_bridge_send_raw(Rcd330VipState *s, uint8_t type, uint8_t flags,
+                                const uint8_t *payload, uint16_t len)
+{
+    uint8_t frame[sizeof(VipBridgeHdr) + VIP_BRIDGE_MAX_PAYLOAD];
+    VipBridgeHdr hdr;
+
+    if (!qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+        len > VIP_BRIDGE_MAX_PAYLOAD) {
+        return;
+    }
+
+    hdr.magic = cpu_to_le32(VIP_BRIDGE_MAGIC);
+    hdr.type = type;
+    hdr.flags = flags;
+    hdr.len = cpu_to_le16(len);
+
+    memcpy(frame, &hdr, sizeof(hdr));
+    if (len > 0 && payload) {
+        memcpy(frame + sizeof(hdr), payload, len);
+    }
+    qemu_chr_fe_write_all(&s->bridge_chr, frame, sizeof(hdr) + len);
+}
+
+static void vip_bridge_enqueue_raw_frame(Rcd330VipState *s,
+                                         const uint8_t *buf, uint16_t len)
+{
+    if (len < 6 || len > IPCL_MAX_FRAME || s->q_count >= VIP_QUEUE_CAP) {
+        return;
+    }
+    IpclFrame *f = &s->queue[s->q_tail];
+    memcpy(f->data, buf, len);
+    f->len = len;
+    s->q_tail = (s->q_tail + 1) % VIP_QUEUE_CAP;
+    s->q_count++;
+}
+
+static void vip_bridge_ack_bh(void *opaque)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    static const uint8_t ipcl_ack[5] = { 0x00, 0x05, 0x01, 0x23, 0x48 };
+
+    if (!s->bridge_enabled || s->bridge_in_exchange ||
+        !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+        return;
+    }
+    s->bridge_srq_low = false;
+    vip_bridge_send_raw(s, VIP_BRIDGE_SPI_REQ, 0, ipcl_ack, sizeof(ipcl_ack));
+}
+
+static void vip_bridge_feed_bytes(Rcd330VipState *s, const uint8_t *buf,
+                                  size_t size)
+{
+    size_t off = 0;
+
+    while (off < size) {
+        size_t space = sizeof(s->bridge_rx_accum) - s->bridge_rx_len;
+        size_t chunk = MIN(size - off, space);
+        memcpy(s->bridge_rx_accum + s->bridge_rx_len, buf + off, chunk);
+        s->bridge_rx_len += chunk;
+        off += chunk;
+
+        while (s->bridge_rx_len >= sizeof(VipBridgeHdr)) {
+            uint32_t magic = ldl_le_p(s->bridge_rx_accum);
+            uint8_t mtype = s->bridge_rx_accum[4];
+            uint16_t plen = lduw_le_p(s->bridge_rx_accum + 6);
+            size_t frame_len;
+
+            if (magic != VIP_BRIDGE_MAGIC || plen > VIP_BRIDGE_MAX_PAYLOAD) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "rcd330-vip: invalid bridge header "
+                              "(magic=0x%08x len=%u), resetting stream\n",
+                              magic, plen);
+                s->bridge_rx_len = 0;
+                break;
+            }
+
+            frame_len = sizeof(VipBridgeHdr) + plen;
+            if (s->bridge_rx_len < frame_len) {
+                break;
+            }
+
+            const uint8_t *payload = s->bridge_rx_accum + sizeof(VipBridgeHdr);
+            switch (mtype) {
+            case VIP_BRIDGE_SPI_RESP:
+                if (s->bridge_in_exchange) {
+                    memcpy(s->bridge_resp_buf, payload, plen);
+                    s->bridge_resp_len = plen;
+                    s->bridge_resp_ready = true;
+                }
+                break;
+            case VIP_BRIDGE_GPIO_SRQ:
+                if (plen >= 1) {
+                    bool low = (payload[0] == 0);
+                    s->bridge_srq_low = low;
+                    qemu_set_irq(s->srq_irq, low ? 0 : 1);
+                    if (low && s->bridge_need_ack && !s->bridge_in_exchange) {
+                        s->bridge_need_ack = false;
+                        qemu_bh_schedule(s->bridge_ack_bh);
+                    }
+                }
+                break;
+            case VIP_BRIDGE_GPIO_REV:
+                if (plen >= 1) {
+                    s->rev_gear = (payload[0] == 0) ? 1 : 0;
+                    qemu_set_irq(s->rev_gpio_irq, payload[0] ? 1 : 0);
+                }
+                break;
+            default:
+                break;
+            }
+
+            if (s->bridge_rx_len > frame_len) {
+                memmove(s->bridge_rx_accum, s->bridge_rx_accum + frame_len,
+                        s->bridge_rx_len - frame_len);
+            }
+            s->bridge_rx_len -= frame_len;
+        }
+    }
+}
+
+static int vip_bridge_can_receive(void *opaque)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    return (int)(sizeof(s->bridge_rx_accum) - s->bridge_rx_len);
+}
+
+static void vip_bridge_receive(void *opaque, const uint8_t *buf, int size)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    if (size > 0) {
+        vip_bridge_feed_bytes(s, buf, (size_t)size);
+    }
+}
+
+static void vip_bridge_event(void *opaque, QEMUChrEvent event)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    if (event == CHR_EVENT_OPENED || event == CHR_EVENT_CLOSED) {
+        s->bridge_rx_len = 0;
+        s->bridge_resp_ready = false;
+        s->bridge_need_ack = false;
+        if (event == CHR_EVENT_CLOSED) {
+            s->bridge_srq_low = false;
+            qemu_irq_raise(s->srq_irq);
+        }
+    }
+}
+
+static bool vip_bridge_exchange(Rcd330VipState *s, const uint8_t *mosi,
+                                uint16_t mosi_len, uint8_t flags,
+                                uint8_t *miso_out, uint16_t *miso_len_out)
+{
+    Chardev *chr = qemu_chr_fe_get_driver(&s->bridge_chr);
+    ChardevClass *cc;
+    int64_t deadline;
+
+    if (!chr || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+        mosi_len > VIP_BRIDGE_MAX_PAYLOAD) {
+        if (miso_out && mosi_len > 0) {
+            memset(miso_out, 0, mosi_len);
+        }
+        if (miso_len_out) {
+            *miso_len_out = mosi_len;
+        }
+        return false;
+    }
+
+    cc = CHARDEV_GET_CLASS(chr);
+    s->bridge_in_exchange = true;
+    s->bridge_resp_ready = false;
+    s->bridge_resp_len = 0;
+
+    vip_bridge_send_raw(s, VIP_BRIDGE_SPI_REQ, flags, mosi, mosi_len);
+
+    deadline = g_get_monotonic_time() + 200 * 1000; /* 200 ms bounded wait */
+    while (!s->bridge_resp_ready && g_get_monotonic_time() < deadline) {
+        uint8_t tmp[256];
+        int r;
+        if (!cc->chr_sync_read) {
+            break;
+        }
+        r = cc->chr_sync_read(chr, tmp, sizeof(tmp));
+        if (r > 0) {
+            vip_bridge_feed_bytes(s, tmp, (size_t)r);
+        } else if (r == 0) {
+            break; /* peer disconnected */
+        } else if (errno == EAGAIN || errno == EINTR) {
+            g_usleep(200);
+        } else {
+            break;
+        }
+    }
+
+    s->bridge_in_exchange = false;
+
+    if (s->bridge_resp_ready) {
+        uint16_t n = MIN(s->bridge_resp_len, (uint16_t)VIP_BRIDGE_MAX_PAYLOAD);
+        if (miso_out && n > 0) {
+            memcpy(miso_out, s->bridge_resp_buf, n);
+        }
+        if (miso_len_out) {
+            *miso_len_out = n;
+        }
+        return true;
+    }
+
+    if (miso_out && mosi_len > 0) {
+        memset(miso_out, 0, mosi_len);
+    }
+    if (miso_len_out) {
+        *miso_len_out = mosi_len;
+    }
+    return false;
+}
+
+static uint32_t vip_ssi_transfer_bridge(Rcd330VipState *s, uint32_t tx)
+{
+    uint8_t rx = 0x00;
+
+    switch (s->phase) {
+    case SPI_PHASE_HDR:
+        s->hdr_rx[s->hdr_idx++] = (uint8_t)tx;
+        if (s->hdr_idx == 1) {
+            uint8_t dummy_mosi[2] = { s->hdr_rx[0], 0x00 };
+            uint16_t mlen = 0;
+            vip_bridge_exchange(s, dummy_mosi, 2, 0, s->hdr_tx, &mlen);
+            rx = s->hdr_tx[0];
+        } else {
+            rx = s->hdr_tx[1];
+            s->host_tx_len = ((uint16_t)s->hdr_rx[0] << 8) | s->hdr_rx[1];
+            s->vip_tx_len = ((uint16_t)s->hdr_tx[0] << 8) | s->hdr_tx[1];
+            if (s->host_tx_len == 0x0500 || s->host_tx_len == 0x0005) {
+                s->phase = SPI_PHASE_ACK;
+            } else {
+                s->phase = SPI_PHASE_DATA;
+            }
+            s->data_idx = 0;
+            s->bridge_mosi_len = 0;
+            s->bridge_miso_len = 0;
+            s->bridge_miso_pos = 0;
+        }
+        break;
+
+    case SPI_PHASE_DATA: {
+        uint16_t host_rem = (s->host_tx_len >= 2) ? (s->host_tx_len - 2) : 0;
+        uint16_t vip_rem = (s->vip_tx_len >= 2) ? (s->vip_tx_len - 2) : 0;
+        uint16_t total = MAX(host_rem, vip_rem);
+        if (total == 0) {
+            s->phase = SPI_PHASE_HDR;
+            s->hdr_idx = 0;
+            return 0x00;
+        }
+        if (s->bridge_miso_len == 0) {
+            uint16_t req_len = MIN(total, (uint16_t)VIP_BRIDGE_MAX_PAYLOAD);
+            memset(s->bridge_mosi, 0, req_len);
+            s->bridge_mosi[0] = (uint8_t)tx;
+            vip_bridge_exchange(s, s->bridge_mosi, req_len, 0,
+                                s->bridge_miso, &s->bridge_miso_len);
+            s->bridge_miso_pos = 0;
+        }
+        if (s->bridge_miso_pos < s->bridge_miso_len) {
+            rx = s->bridge_miso[s->bridge_miso_pos++];
+        }
+        s->data_idx++;
+        if (s->data_idx >= total) {
+            s->phase = SPI_PHASE_HDR;
+            s->hdr_idx = 0;
+        }
+        break;
+    }
+
+    case SPI_PHASE_ACK: {
+        if (s->data_idx == 0) {
+            static const uint8_t ack_mosi[3] = { 0x01, 0x23, 0x48 };
+            vip_bridge_exchange(s, ack_mosi, 3, 0,
+                                s->bridge_miso, &s->bridge_miso_len);
+            s->bridge_miso_pos = 0;
+        }
+        if (s->bridge_miso_pos < s->bridge_miso_len) {
+            rx = s->bridge_miso[s->bridge_miso_pos++];
+        }
+        s->data_idx++;
+        if (s->data_idx >= 3) {
+            s->phase = SPI_PHASE_HDR;
+            s->hdr_idx = 0;
+        }
+        break;
+    }
+    }
+
+    return rx;
+}
+
 static uint32_t vip_ssi_transfer(SSIPeripheral *dev, uint32_t tx)
 {
     Rcd330VipState *s = RCD330_VIP(dev);
     uint8_t rx = 0xff;
+
+    if (s->bridge_enabled) {
+        return vip_ssi_transfer_bridge(s, tx);
+    }
 
     switch (s->phase) {
     case SPI_PHASE_HDR:
@@ -2524,6 +2847,32 @@ static uint64_t vip_mmio_read(void *opaque, hwaddr offset, unsigned size)
     Rcd330VipState *s = RCD330_VIP(opaque);
     (void)size;
     if (offset == 0x10) {
+        if (s->bridge_enabled && s->q_count == 0 &&
+            s->bridge_srq_low && !s->bridge_need_ack) {
+            uint8_t zero_hdr[2] = { 0x00, 0x00 };
+            uint8_t miso[VIP_BRIDGE_MAX_PAYLOAD];
+            uint16_t mlen = 0;
+            bool ok = vip_bridge_exchange(s, zero_hdr, sizeof(zero_hdr),
+                                          VIP_BRIDGE_FLAG_AUTO_LEN,
+                                          miso, &mlen);
+            s->bridge_srq_low = false;
+            if (ok && mlen >= 5 && miso[0] == 0x00 && miso[1] == 0x05 &&
+                miso[2] == 0x01) {
+                /* Absorbed State-3 IPCL ACK; VIP returns to State 1 */
+                s->bridge_need_ack = false;
+            } else if (ok && mlen >= 6) {
+                uint16_t flen = ((uint16_t)miso[0] << 8) | miso[1];
+                s->bridge_need_ack = true;
+                if (flen >= 6 && flen <= mlen && flen <= IPCL_MAX_FRAME) {
+                    memcpy(s->mmio_rx_buf, miso, flen);
+                    s->mmio_rx_len = flen;
+                    s->mmio_rx_pos = 0;
+                    return s->mmio_rx_len;
+                }
+            } else if (ok) {
+                s->bridge_need_ack = true;
+            }
+        }
         if (s->q_count > 0) {
             IpclFrame *f = &s->queue[s->q_head];
             memcpy(s->mmio_rx_buf, f->data, f->len);
@@ -2545,7 +2894,10 @@ static uint64_t vip_mmio_read(void *opaque, hwaddr offset, unsigned size)
     }
     if (offset == 0x18) {
         uint32_t st = 0;
-        if (s->q_count > 0) st |= 1u;
+        if (s->q_count > 0 ||
+            (s->bridge_enabled && s->bridge_srq_low && !s->bridge_need_ack)) {
+            st |= 1u;
+        }
         if (s->key_count > 0) st |= 2u;
         if (!s->rev_gear) st |= 4u;
         return st;
@@ -2576,8 +2928,31 @@ static void vip_mmio_write(void *opaque, hwaddr offset, uint64_t val, unsigned s
         if (s->mmio_tx_len >= 6) {
             uint16_t flen = ((uint16_t)s->mmio_tx_buf[0] << 8) | s->mmio_tx_buf[1];
             if (flen >= 6 && flen <= s->mmio_tx_len) {
-                vip_handle_host_frame(s, s->mmio_tx_buf + 2, flen - 4);
-                vip_pulse_srq(s);
+                if (s->bridge_enabled) {
+                    uint8_t miso[VIP_BRIDGE_MAX_PAYLOAD];
+                    uint16_t mlen = 0;
+                    if (s->bridge_need_ack) {
+                        static const uint8_t ack[5] = { 0x00, 0x05, 0x01, 0x23, 0x48 };
+                        s->bridge_need_ack = false;
+                        vip_bridge_exchange(s, ack, sizeof(ack), 0, miso, &mlen);
+                    }
+                    bool ok = vip_bridge_exchange(s, s->mmio_tx_buf, flen,
+                                                  VIP_BRIDGE_FLAG_AUTO_LEN,
+                                                  miso, &mlen);
+                    s->bridge_srq_low = false;
+                    if (ok) {
+                        s->bridge_need_ack = true;
+                        if (mlen >= 6) {
+                            uint16_t vlen = ((uint16_t)miso[0] << 8) | miso[1];
+                            if (vlen >= 6 && vlen <= mlen) {
+                                vip_bridge_enqueue_raw_frame(s, miso, vlen);
+                            }
+                        }
+                    }
+                } else {
+                    vip_handle_host_frame(s, s->mmio_tx_buf + 2, flen - 4);
+                    vip_pulse_srq(s);
+                }
             }
         }
         s->mmio_tx_len = 0;
@@ -2662,6 +3037,14 @@ static void vip_realize(SSIPeripheral *dev, Error **errp)
                           "rcd330-vip-mmio", 0x1000);
     qemu_chr_fe_set_handlers(&s->chr, vip_chr_can_receive, vip_chr_receive,
                              vip_chr_event, NULL, s, NULL, true);
+
+    s->bridge_ack_bh = qemu_bh_new(vip_bridge_ack_bh, s);
+    s->bridge_enabled = (qemu_chr_fe_get_driver(&s->bridge_chr) != NULL);
+    if (s->bridge_enabled) {
+        qemu_chr_fe_set_handlers(&s->bridge_chr, vip_bridge_can_receive,
+                                 vip_bridge_receive, vip_bridge_event,
+                                 NULL, s, NULL, true);
+    }
 }
 
 static void vip_reset_hold(Object *obj, ResetType type)
@@ -2745,6 +3128,15 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->knob_a_level = false;
     s->srq_low = false;
     s->knob_pending_steps = 0;
+    s->bridge_srq_low = false;
+    s->bridge_need_ack = false;
+    s->bridge_in_exchange = false;
+    s->bridge_resp_ready = false;
+    s->bridge_rx_len = 0;
+    s->bridge_resp_len = 0;
+    s->bridge_miso_len = 0;
+    s->bridge_miso_pos = 0;
+    s->bridge_mosi_len = 0;
 }
 
 static void vip_reset_exit(Object *obj, ResetType type)
@@ -2760,6 +3152,7 @@ static void vip_reset_exit(Object *obj, ResetType type)
 
 static const Property vip_properties[] = {
     DEFINE_PROP_CHR("chardev", Rcd330VipState, chr),
+    DEFINE_PROP_CHR("bridge-chr", Rcd330VipState, bridge_chr),
     DEFINE_PROP_UINT8("platform", Rcd330VipState, prop_platform, 1),
     DEFINE_PROP_UINT8("brand", Rcd330VipState, prop_brand, 2),
     DEFINE_PROP_UINT8("vehicle", Rcd330VipState, prop_vehicle, 0x13),
