@@ -175,8 +175,9 @@ static const MemoryRegionOps rh850_f1l_cflash_ops = {
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
-#define RH850_F1L_STOCK_TRAILER_SIZE 12u
-#define RH850_F1L_MAX_IMAGE_FILE     (16 * MiB)
+#define RH850_F1L_STOCK_TRAILER_SIZE  12u
+#define RH850_F1L_SIGNED_TRAILER_SIZE 768u /* 3x 256-byte RSA-2048 signatures */
+#define RH850_F1L_MAX_IMAGE_FILE      (16 * MiB)
 
 static void rh850_f1l_load_image(const char *filename)
 {
@@ -219,8 +220,9 @@ static void rh850_f1l_load_image(const char *filename)
     }
 
     if (len > RH850_F1L_CFLASH_SIZE) {
-        /* Stock vipImage.bin is 1 MiB + 12-byte metadata trailer */
-        if (len != RH850_F1L_CFLASH_SIZE + RH850_F1L_STOCK_TRAILER_SIZE) {
+        /* Stock vipImage.bin is 1 MiB + 12 B (unsigned) or 768 B (signed) */
+        if (len != RH850_F1L_CFLASH_SIZE + RH850_F1L_STOCK_TRAILER_SIZE &&
+            len != RH850_F1L_CFLASH_SIZE + RH850_F1L_SIGNED_TRAILER_SIZE) {
             warn_report("rh850-f1l: raw image '%s' (%zu bytes) exceeds 1 MiB "
                         "Code Flash; truncating to %" PRIu64 " bytes",
                         filename, (size_t)len, (uint64_t)RH850_F1L_CFLASH_SIZE);
