@@ -21,6 +21,10 @@ enum VipBridgeType {
     VIP_BRIDGE_GPIO_SRQ  = 3, /* RH850 -> ARM: payload[0] = P10_15 (0=active, 1=idle) */
     VIP_BRIDGE_GPIO_REV  = 4, /* RH850 -> ARM: payload[0] = REV (0=rev, 1=fwd) */
     VIP_BRIDGE_CAN_RX    = 5, /* Host/ARM -> RH850: LE u32 can_id + u8 dlc + data */
+    VIP_BRIDGE_ADC_SET   = 6, /* Host/ARM -> RH850: u8 ch + LE u16 counts */
+    VIP_BRIDGE_GPIO_IN   = 7, /* Host/ARM -> RH850: u8 group + u8 bit + u8 level */
+    VIP_BRIDGE_VOL_STEP  = 8, /* Host/ARM -> RH850: int8_t steps (+CW/-CCW) */
+    VIP_BRIDGE_TUNER_SET = 9, /* Host/ARM -> RH850: virtual SAF775x tuner state */
 };
 
 typedef struct QEMU_PACKED VipBridgeHdr {

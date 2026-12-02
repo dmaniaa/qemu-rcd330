@@ -40,6 +40,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(RH850F1LPeriphState, RH850_F1L_PERIPH)
 #define RH850_F1L_RLIN3_BASE  0xffcf0000u
 #define RH850_F1L_RLIN3_SIZE  0x400u
 
+#define RH850_F1L_INTP_VOLA_IRQ   6   /* P10_9  (volume encoder A, both edges) */
+#define RH850_F1L_INTP_VOLB_IRQ   7   /* P10_10 (volume encoder B, both edges) */
+#define RH850_F1L_INTP_PWR_IRQ    31  /* P0_6   (power button, falling edge) */
+#define RH850_F1L_INTP_KL30_IRQ   35  /* P8_0   (KL30 battery OK, falling edge) */
 #define RH850_F1L_INTP9_IRQ       141
 #define RH850_F1L_RSCAN_RXF_IRQ   15
 #define RH850_F1L_RIIC0_EE_IRQ    68
@@ -61,6 +65,10 @@ struct RH850F1LPortState {
 
     MemoryRegion mmio;
     qemu_irq intp9_irq;
+    qemu_irq intp_pwr_irq;
+    qemu_irq intp_kl30_irq;
+    qemu_irq intp_vol_a_irq;
+    qemu_irq intp_vol_b_irq;
     qemu_irq srq_out;
     qemu_irq rev_out;
 
@@ -70,6 +78,15 @@ struct RH850F1LPortState {
     bool last_srq_level;
     bool last_rev_level;
     bool last_cs_level;
+    bool last_pwr_level;
+    bool last_kl30_level;
+    bool last_vol_a_level;
+    bool last_vol_b_level;
+
+    QEMUTimer *vol_timer;
+    int32_t vol_pending_steps;
+    int8_t vol_cur_dir;
+    bool vol_mid_phase;
 };
 
 struct RH850F1LPeriphState {
@@ -96,15 +113,27 @@ struct RH850F1LPeriphState {
     uint32_t rscan_fifo_head;
     uint32_t rscan_fifo_count;
 
-    /* RIIC0 */
+    /* RIIC0 + virtual SAF775x tuner responder */
     uint32_t riic_regs[RH850_F1L_RIIC0_SIZE / 4];
     QEMUBH *riic_bh;
     bool riic_awaiting_addr;
     bool riic_read_mode;
+    bool riic_rx_dummy;
     uint8_t riic_pending_irq_mask; /* bit0=EE, bit1=RI, bit2=TI, bit3=TE */
+    uint8_t riic_cur_addr;
+    uint8_t riic_tx_buf[16];
+    uint8_t riic_tx_len;
+    uint8_t riic_rx_buf[32];
+    uint8_t riic_rx_pos;
+    uint8_t riic_rx_len;
+    uint16_t tuner_freq;
+    uint8_t tuner_band;
+    uint8_t tuner_signal;
+    uint8_t tuner_rds_ps[8];
 
     /* ADCA0, TAU, WDTA0 */
     uint32_t adca_regs[RH850_F1L_ADCA0_SIZE / 4];
+    uint16_t adca_ch[16];
     uint16_t taud_regs[RH850_F1L_TAUD0_SIZE / 2];
     uint16_t taub_regs[RH850_F1L_TAUB0_SIZE / 2];
     uint32_t tauj_regs[RH850_F1L_TAUJ0_SIZE / 4];
@@ -113,7 +142,11 @@ struct RH850F1LPeriphState {
 };
 
 void rh850_f1l_port_set_input(DeviceState *dev, int group, int bit, bool level);
+void rh850_f1l_port_queue_vol_steps(DeviceState *dev, int8_t steps);
 bool rh850_f1l_rscan_inject_frame(DeviceState *dev, uint32_t can_id,
                                   const uint8_t *data, uint8_t dlc);
+void rh850_f1l_adca_set_channel(DeviceState *dev, uint8_t ch, uint16_t counts);
+void rh850_f1l_tuner_set(DeviceState *dev, uint16_t freq, uint8_t band,
+                         uint8_t signal, const uint8_t rds_ps[8]);
 
 #endif /* HW_RH850_F1L_PERIPH_H */

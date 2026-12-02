@@ -207,6 +207,17 @@ struct Rcd330VipState {
     bool bridge_tx_inflight;
     VipBridgeState bridge_state;
     QEMUTimer *bridge_timer;
+    QEMUTimer *bridge_can_timer;
+    QEMUTimer *bridge_swc_timer;
+    uint8_t bridge_swc_cnt;
+    uint8_t bridge_boot_phase;
+    uint8_t can_time_year;  /* years since 2000 (0..127) */
+    uint8_t can_time_month; /* 1..12 */
+    uint8_t can_time_day;   /* 1..31 */
+    uint8_t can_time_hour;  /* 0..23 */
+    uint8_t can_time_min;   /* 0..59 */
+    uint8_t can_time_sec;   /* 0..59 */
+    uint8_t time_24h;       /* 0=24h, 1=12h (CAN 0x60e b0 bit 7) */
     uint8_t bridge_rx_accum[sizeof(VipBridgeHdr) + VIP_BRIDGE_MAX_PAYLOAD];
     size_t bridge_rx_len;
     IpclFrame bridge_tx_q[VIP_QUEUE_CAP];
@@ -1755,11 +1766,295 @@ static void vip_bridge_send_can_rx(Rcd330VipState *s, uint32_t can_id,
     vip_bridge_send_raw(s, VIP_BRIDGE_CAN_RX, 0, pkt, (uint16_t)(5 + dlc));
 }
 
+static void vip_bridge_send_adc(Rcd330VipState *s, uint8_t ch, uint16_t counts)
+{
+    uint8_t pkt[3];
+
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+        return;
+    }
+    pkt[0] = ch;
+    stw_le_p(pkt + 1, counts & 0x0fffu);
+    vip_bridge_send_raw(s, VIP_BRIDGE_ADC_SET, 0, pkt, sizeof(pkt));
+}
+
+static void vip_bridge_send_gpio_in(Rcd330VipState *s, uint8_t group,
+                                    uint8_t bit, bool level)
+{
+    uint8_t pkt[3] = { group, bit, level ? 1 : 0 };
+
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+        return;
+    }
+    vip_bridge_send_raw(s, VIP_BRIDGE_GPIO_IN, 0, pkt, sizeof(pkt));
+}
+
+static void vip_bridge_send_vol_step(Rcd330VipState *s, int8_t steps)
+{
+    uint8_t pkt = (uint8_t)steps;
+
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+        steps == 0) {
+        return;
+    }
+    vip_bridge_send_raw(s, VIP_BRIDGE_VOL_STEP, 0, &pkt, 1);
+}
+
+static void vip_bridge_send_tuner_set(Rcd330VipState *s)
+{
+    /* Payload: LE u16 freq, u8 band, u8 signal_lvl, char rds_ps[8] */
+    uint8_t pkt[12];
+
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+        return;
+    }
+    memset(pkt, ' ', sizeof(pkt));
+    stw_le_p(pkt, s->fm_freq);
+    pkt[2] = s->tuner_band;
+    pkt[3] = 0x80; /* strong locked signal */
+    size_t ps_len = strnlen(s->rds_ps, 8);
+    if (ps_len > 0) {
+        memcpy(pkt + 4, s->rds_ps, ps_len);
+    }
+    vip_bridge_send_raw(s, VIP_BRIDGE_TUNER_SET, 0, pkt, sizeof(pkt));
+}
+
+static void vip_bridge_send_can_ign(Rcd330VipState *s)
+{
+    /* PQ35 ZAS 0x575 (dlc=1 -> 0xfee01114): b0 bit0=CL_S, bit1=CL_15, bit3=CL_58 */
+    uint8_t zas = (uint8_t)(((s->ign_state >= 1) ? 0x01u : 0u) |
+                            ((s->ign_state >= 2) ? 0x02u : 0u) |
+                            (s->cl_58 ? 0x08u : 0u));
+    vip_bridge_send_can_rx(s, 0x575, &zas, 1);
+}
+
+static void vip_bridge_send_can_bsg(Rcd330VipState *s)
+{
+    /* PQ35 BSG 0x470 (dlc=2 -> 0xfee01118..1119):
+     * b0 bit5=REV; b1 bit0=RR, bit1=RL, bit2=FL, bit3=FR, bit5=Trunk */
+    uint8_t bsg[2] = {
+        (uint8_t)(s->rev_gear ? 0x20u : 0x00u),
+        (uint8_t)(((s->doors_mask & 8) ? 0x01u : 0u) |
+                  ((s->doors_mask & 4) ? 0x02u : 0u) |
+                  ((s->doors_mask & 1) ? 0x04u : 0u) |
+                  ((s->doors_mask & 2) ? 0x08u : 0u) |
+                  ((s->doors_mask & 16) ? 0x20u : 0u)),
+    };
+    vip_bridge_send_can_rx(s, 0x470, bsg, sizeof(bsg));
+}
+
+static void vip_bridge_send_can_dim(Rcd330VipState *s)
+{
+    /* PQ35 Dimming 0x635 (dlc=3 -> 0xfee0111c..111e):
+     * b0 = cl_58d & 0x7f (bit7=0 valid, !=0 means CL58 on), b1 = cl_58s, b2 = light */
+    uint8_t dim[3] = {
+        (uint8_t)(s->cl_58d & 0x7fu),
+        s->cl_58s,
+        s->light_sensor,
+    };
+    vip_bridge_send_can_rx(s, 0x635, dim, sizeof(dim));
+}
+
+static void vip_bridge_send_can_kombi(Rcd330VipState *s)
+{
+    /* PQ35 Kombi 0x527 (dlc=8 -> 0xfee01134..113b):
+     * 0x44ff2 speed: raw=kmh*100 -> b1=(raw&0x7f)<<1, b2=(raw>>7)&0xff
+     * 0x2e83e ext_temp: b5=(temp_c + 50)*2 */
+    uint32_t raw = (uint32_t)s->speed_kmh * 100u;
+    if (raw > 32767u) {
+        raw = 32767u;
+    }
+    uint8_t kombi[8] = {
+        0,
+        (uint8_t)((raw & 0x7fu) << 1),
+        (uint8_t)((raw >> 7) & 0xffu),
+        0,
+        0,
+        (uint8_t)((s->ext_temp_c + 50) * 2),
+        0,
+        0,
+    };
+    vip_bridge_send_can_rx(s, 0x527, kombi, sizeof(kombi));
+}
+
+static void vip_bridge_send_can_rpm(Rcd330VipState *s)
+{
+    /* PQ35 Motor 0x35b (dlc=5 -> 0xfee0113c..1140):
+     * 0x4501a rpm: raw=rpm*4 -> b1=raw&0xff, b2=(raw>>8)&0xff */
+    uint16_t raw = (uint16_t)(s->rpm * 4u);
+    uint8_t rpm[5] = {
+        0,
+        (uint8_t)(raw & 0xffu),
+        (uint8_t)((raw >> 8) & 0xffu),
+        0,
+        0,
+    };
+    vip_bridge_send_can_rx(s, 0x35b, rpm, sizeof(rpm));
+}
+
+static void vip_bridge_send_can_handbrake(Rcd330VipState *s)
+{
+    /* PQ35 Kombi 0x497 (dlc=8 -> 0xfee011b8): 0x2e892 b2 bit7=handbrake */
+    uint8_t hb[8] = {
+        0, 0, (uint8_t)(s->handbrake ? 0x80u : 0x00u), 0, 0, 0, 0, 0
+    };
+    vip_bridge_send_can_rx(s, 0x497, hb, sizeof(hb));
+}
+
+static void vip_bridge_send_can_lang(Rcd330VipState *s)
+{
+    /* PQ35 0x653 (dlc=4 -> 0xfee01128..112b): 0x2e5d0 b0 bit7=valid, 0x2e5e0 b1=lang */
+    uint8_t lang[4] = {
+        (uint8_t)(s->can_lang_valid ? 0x80u : 0x00u),
+        s->can_lang_code,
+        0,
+        0,
+    };
+    vip_bridge_send_can_rx(s, 0x653, lang, sizeof(lang));
+}
+
+static void vip_bridge_send_can_units(Rcd330VipState *s)
+{
+    /* PQ35 0x60e (dlc=2 -> 0xfee01124): b0 bit1=temp_unit_f, bit7=time_12h */
+    uint8_t units[2] = {
+        (uint8_t)((s->temp_unit_f ? 0x02u : 0x00u) |
+                  (s->time_24h ? 0x80u : 0x00u)),
+        0,
+    };
+    vip_bridge_send_can_rx(s, 0x60e, units, sizeof(units));
+}
+
+static void vip_bridge_send_can_odo_time(Rcd330VipState *s)
+{
+    /* PQ35 0x65d (dlc=8 -> 0xfee010bc..10c3):
+     * 0x44d2a odo20 (b1..b3[3:0]), 0x44d5a yr7, 0x2e786 mo4, 0x44d86 dy5,
+     * 0x44db2 hr5, 0x2e7ae mn6, 0x44dde sc6, b7 bit7=0 valid */
+    uint32_t odo = s->odometer_km & 0xfffffu;
+    uint8_t yr = s->can_time_year & 0x7fu;
+    uint8_t mo = s->can_time_month & 0x0fu;
+    uint8_t dy = s->can_time_day & 0x1fu;
+    uint8_t hr = s->can_time_hour & 0x1fu;
+    uint8_t mn = s->can_time_min & 0x3fu;
+    uint8_t sc = s->can_time_sec & 0x3fu;
+    uint8_t pkt[8] = {
+        0x00,
+        (uint8_t)(odo & 0xffu),
+        (uint8_t)((odo >> 8) & 0xffu),
+        (uint8_t)(((odo >> 16) & 0x0fu) | ((yr & 0x0fu) << 4)),
+        (uint8_t)(((yr >> 4) & 0x07u) | ((mo & 0x0fu) << 3) | ((dy & 0x01u) << 7)),
+        (uint8_t)(((dy >> 1) & 0x0fu) | ((hr & 0x0fu) << 4)),
+        (uint8_t)(((hr >> 4) & 0x01u) | ((mn & 0x3fu) << 1) | ((sc & 0x01u) << 7)),
+        (uint8_t)((sc >> 1) & 0x1fu),
+    };
+    vip_bridge_send_can_rx(s, 0x65d, pkt, sizeof(pkt));
+}
+
+static void vip_bridge_send_can_swc(Rcd330VipState *s, uint8_t code)
+{
+    /* PQ35 MFL 0x5c1 (dlc=4 -> 0xfee01174): 0x2e4da b0=code, b2[3:0]=rolling cnt */
+    s->bridge_swc_cnt = (s->bridge_swc_cnt + 1u) & 0x0fu;
+    uint8_t swc[4] = { code, 0x00, s->bridge_swc_cnt, 0x00 };
+    vip_bridge_send_can_rx(s, 0x5c1, swc, sizeof(swc));
+}
+
+static void vip_bridge_swc_timer_cb(void *opaque)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    if (s->bridge_enabled && qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+        vip_bridge_send_can_swc(s, 0x00);
+    }
+}
+
+static void vip_bridge_send_can_ops(Rcd330VipState *s, uint8_t a, uint8_t b,
+                                    uint8_t c, uint8_t d)
+{
+    /* PQ35 BAP PDC (LSG 0x0A) on CAN 0x6da:
+     * Short Status (opcode 4): b0=(4<<4)|(0x0A>>2)=0x42, b1=((0x0A&3)<<6)|fct */
+    bool active = !(a >= 250 && b >= 250 && c >= 250 && d >= 250);
+    uint8_t st[8] = { 0x42, (uint8_t)(0x80u | 0x10u), active ? 1 : 0, 0, 0, 0, 0, 0 };
+    uint8_t dist[8] = { 0x42, (uint8_t)(0x80u | 0x11u), a, b, c, d, 0, 0 };
+    vip_bridge_send_can_rx(s, 0x6da, st, sizeof(st));
+    vip_bridge_send_can_rx(s, 0x6da, dist, sizeof(dist));
+}
+
+static void vip_bridge_send_can_climate(Rcd330VipState *s, uint8_t fl, uint8_t fr,
+                                        uint8_t fan, uint8_t mode)
+{
+    /* PQ35 BAP Climate/HVAC (LSG 0x01) on CAN 0x6d6 */
+    uint8_t clim[8] = { 0x40, (uint8_t)(0x40u | 0x10u), fl, fr, fan, mode, 0, 0 };
+    vip_bridge_send_can_rx(s, 0x6d6, clim, sizeof(clim));
+}
+
+static void vip_bridge_send_can_mfa(Rcd330VipState *s, uint16_t spd, uint16_t cons,
+                                    uint16_t range_km, uint32_t trip_km)
+{
+    /* PQ35 BAP MFA (LSG 0x07) on CAN 0x6d8 */
+    uint8_t mfa1[8] = {
+        0x41, (uint8_t)(0xc0u | 0x10u),
+        (uint8_t)(range_km & 0xffu), (uint8_t)((range_km >> 8) & 0xffu),
+        (uint8_t)(cons & 0xffu), (uint8_t)((cons >> 8) & 0xffu),
+        (uint8_t)(spd & 0xffu), (uint8_t)((spd >> 8) & 0xffu),
+    };
+    uint8_t mfa2[8] = {
+        0x41, (uint8_t)(0xc0u | 0x11u),
+        (uint8_t)(trip_km & 0xffu), (uint8_t)((trip_km >> 8) & 0xffu),
+        (uint8_t)((trip_km >> 16) & 0xffu), 0, 0, 0,
+    };
+    vip_bridge_send_can_rx(s, 0x6d8, mfa1, sizeof(mfa1));
+    vip_bridge_send_can_rx(s, 0x6d8, mfa2, sizeof(mfa2));
+}
+
+static void vip_bridge_can_timer_cb(void *opaque)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+        return;
+    }
+    /* Periodic PQ35 ZAS 0x575 keepalive keeps RH850 0x2e390 (CL_15) active.
+     * On cold boot (retained RAM 0xFEE00144 == 0), stock RH850 enters
+     * PWR_STATE_OFF_USER (7) on CL_15 until a short P0_6 power button press
+     * transitions it to PWR_STATE_RUN (3). Issue one 120 ms press if !pwr_off. */
+    if (s->bridge_boot_phase == 0) {
+        vip_bridge_send_can_ign(s);
+        s->bridge_boot_phase = 1;
+        timer_mod(s->bridge_can_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500);
+        return;
+    }
+    if (s->bridge_boot_phase == 1) {
+        vip_bridge_send_can_ign(s);
+        if (!s->pwr_off && s->ign_state >= 1 && !s->pwr_btn_down) {
+            vip_bridge_send_gpio_in(s, 0, 6, false);
+            s->bridge_boot_phase = 2;
+            timer_mod(s->bridge_can_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 120);
+            return;
+        }
+        s->bridge_boot_phase = 3;
+    } else if (s->bridge_boot_phase == 2) {
+        if (!s->pwr_btn_down) {
+            vip_bridge_send_gpio_in(s, 0, 6, true);
+        }
+        s->bridge_boot_phase = 3;
+    } else {
+        vip_bridge_send_can_ign(s);
+    }
+
+    timer_mod(s->bridge_can_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500);
+}
+
 static void vip_bridge_enqueue_rx_frame(Rcd330VipState *s,
                                         const uint8_t *buf, uint16_t len)
 {
-    if (len < 6 || len > IPCL_MAX_FRAME || s->q_count >= VIP_QUEUE_CAP) {
+    if (len < 6 || len > IPCL_MAX_FRAME) {
         return;
+    }
+    if (s->q_count >= VIP_QUEUE_CAP) {
+        /* Evict oldest unread pre-boot/stale frame so fresh replies are never lost */
+        s->q_head = (s->q_head + 1) % VIP_QUEUE_CAP;
+        s->q_count--;
     }
     IpclFrame *f = &s->queue[s->q_tail];
     memcpy(f->data, buf, len);
@@ -1851,6 +2146,93 @@ static void vip_bridge_enqueue_tx(Rcd330VipState *s,
     if (s->bridge_state == BRIDGE_ST_IDLE && s->bridge_srq_low) {
         vip_bridge_start_data(s);
     }
+}
+
+static void vip_bridge_send_ipcl(Rcd330VipState *s, uint8_t grp, uint8_t sub,
+                                 const uint8_t *payload, uint16_t plen)
+{
+    uint8_t frame[IPCL_MAX_FRAME];
+    uint16_t sub_len;
+    uint16_t total;
+    uint16_t crc;
+
+    if (!s->bridge_enabled || plen + 8 > IPCL_MAX_FRAME) {
+        return;
+    }
+    sub_len = (uint16_t)(4 + plen);
+    total = (uint16_t)(2 + sub_len + 2);
+    frame[0] = (uint8_t)((total >> 8) & 0xffu);
+    frame[1] = (uint8_t)(total & 0xffu);
+    frame[2] = (uint8_t)((sub_len >> 8) & 0xffu);
+    frame[3] = (uint8_t)(sub_len & 0xffu);
+    frame[4] = grp;
+    frame[5] = sub;
+    if (plen > 0 && payload) {
+        memcpy(&frame[6], payload, plen);
+    }
+    crc = ipcl_crc16(frame, (size_t)(6 + plen));
+    frame[6 + plen] = (uint8_t)((crc >> 8) & 0xffu);
+    frame[7 + plen] = (uint8_t)(crc & 0xffu);
+    vip_bridge_enqueue_tx(s, frame, total);
+}
+
+static void vip_bridge_push_coding(Rcd330VipState *s, bool live)
+{
+    /* Native RH850 IPCL(0x0E, 0x01) DataFlash write to block 0x00B7 (7B PQ coding)
+     * plus case 8 (RVC + vehicle update) and broadcast triggers */
+    if (!s->bridge_enabled || s->coding_len < 7) {
+        return;
+    }
+    uint8_t df_wr[6 + 7] = {
+        0x05, 0x03, 0x00, 0xb7, 0x00, 0x07,
+        s->coding[0], s->coding[1], s->coding[2], s->coding[3],
+        s->coding[4], s->coding[5], s->coding[6],
+    };
+    vip_bridge_send_ipcl(s, 0x0e, 0x01, df_wr, sizeof(df_wr));
+
+    uint8_t c8[3] = {
+        0x08,
+        (uint8_t)((s->coding[3] & 0x40u) ? 1 : 0),
+        (uint8_t)(s->coding[6] & 0x3fu),
+    };
+    vip_bridge_send_ipcl(s, 0x0e, 0x01, c8, sizeof(c8));
+
+    if (live) {
+        uint8_t vrm_req[1] = { 0x01 };
+        uint8_t spk_req[4] = { 0x03, 0x06, 0x00, 0x01 };
+        vip_bridge_send_ipcl(s, 0x0e, 0x01, vrm_req, sizeof(vrm_req));
+        vip_bridge_send_ipcl(s, 0x07, 0x00, spk_req, sizeof(spk_req));
+    }
+}
+
+static void vip_bridge_push_vrm(Rcd330VipState *s)
+{
+    if (!s->bridge_enabled) {
+        return;
+    }
+    uint8_t set_veh[3] = { 0x07, 0x00, s->vehicle };
+    uint8_t set_pn[2 + 11] = { 0x07, 0x01 };
+    uint8_t df_b3[6 + 11] = { 0x05, 0x03, 0x00, 0xb3, 0x00, 0x0b };
+    memcpy(set_pn + 2, s->part_num, 11);
+    memcpy(df_b3 + 6, s->part_num, 11);
+    vip_bridge_send_ipcl(s, 0x0e, 0x01, set_veh, sizeof(set_veh));
+    vip_bridge_send_ipcl(s, 0x0e, 0x01, set_pn, sizeof(set_pn));
+    vip_bridge_send_ipcl(s, 0x0e, 0x01, df_b3, sizeof(df_b3));
+}
+
+static void vip_bridge_push_engmode(Rcd330VipState *s)
+{
+    if (!s->bridge_enabled) {
+        return;
+    }
+    /* DataFlash block 0x00CF (0x3C bytes = Adaptation mirror 0xFEE00014..) */
+    uint8_t df_cf[6 + 0x3c] = { 0x05, 0x03, 0x00, 0xcf, 0x00, 0x3c };
+    df_cf[6 + 0] = s->eng_mode ? 1 : 0;
+    df_cf[6 + 3] = s->threshold_high;
+    df_cf[6 + 4] = s->ml_country_code;
+    vip_bridge_send_ipcl(s, 0x0e, 0x01, df_cf, sizeof(df_cf));
+    uint8_t req[4] = { 0x03, 0x06, 0x00, 0x07 };
+    vip_bridge_send_ipcl(s, 0x07, 0x00, req, sizeof(req));
 }
 
 static void vip_bridge_handle_spi_resp(Rcd330VipState *s,
@@ -1991,10 +2373,22 @@ static void vip_bridge_event(void *opaque, QEMUChrEvent event)
         if (s->bridge_timer) {
             timer_del(s->bridge_timer);
         }
+        if (s->bridge_can_timer) {
+            timer_del(s->bridge_can_timer);
+        }
+        if (s->bridge_swc_timer) {
+            timer_del(s->bridge_swc_timer);
+        }
         s->bridge_rx_len = 0;
         s->bridge_state = BRIDGE_ST_IDLE;
         s->bridge_tx_inflight = false;
         s->bridge_srq_low = false;
+        s->bridge_boot_phase = 0;
+        if (event == CHR_EVENT_OPENED && s->bridge_can_timer) {
+            /* Start periodic PQ35 CAN keepalive after 200ms */
+            timer_mod(s->bridge_can_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 200);
+        }
     }
 }
 
@@ -2359,7 +2753,12 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
 
     if (sscanf(line, "BTN %63s %d", arg1, &a) == 2) {
         if (!strcmp(arg1, "POWER")) {
-            if (a) {
+            if (s->bridge_enabled) {
+                /* Active-low P0_6 (falling edge -> EIINT ch 31) */
+                s->bridge_boot_phase = 3;
+                s->pwr_btn_down = (a != 0);
+                vip_bridge_send_gpio_in(s, 0, 6, a == 0);
+            } else if (a) {
                 if (!s->pwr_btn_down) {
                     s->pwr_btn_down = true;
                     s->pwr_reboot_fired = false;
@@ -2376,7 +2775,9 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
                 s->pwr_reboot_fired = false;
             }
         } else if (!strcmp(arg1, "MUTE")) {
-            if (a) {
+            if (s->bridge_enabled) {
+                vip_bridge_send_can_swc(s, a ? 0x2au : 0x00u);
+            } else if (a) {
                 vip_send_swc_key(s, 0x5d);
             }
         } else {
@@ -2409,6 +2810,10 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
                               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5000000);
                 }
             }
+        } else if (s->bridge_enabled) {
+            if (a > 64) a = 64;
+            if (a < -64) a = -64;
+            vip_bridge_send_vol_step(s, (int8_t)a);
         } else {
             vip_send_vol_knob(s, a);
         }
@@ -2423,9 +2828,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         }
         s->ign_state = (uint8_t)a;
         if (s->bridge_enabled) {
-            uint8_t zas = (uint8_t)(((s->ign_state >= 1) ? 0x01u : 0u) |
-                                    ((s->ign_state >= 2) ? 0x02u : 0u));
-            vip_bridge_send_can_rx(s, 0x575, &zas, 1);
+            vip_bridge_send_can_ign(s);
         } else {
             vip_send_power_state(s);
         }
@@ -2433,8 +2836,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (sscanf(line, "REV %d", &a) == 1) {
         s->rev_gear = (uint8_t)(a ? 1 : 0);
         if (s->bridge_enabled) {
-            uint8_t bsg[2] = { (uint8_t)(s->rev_gear ? 0x20u : 0x00u), 0x00u };
-            vip_bridge_send_can_rx(s, 0x470, bsg, sizeof(bsg));
+            vip_bridge_send_can_bsg(s);
         } else {
             qemu_set_irq(s->rev_gpio_irq, s->rev_gear ? 0 : 1);
             vip_send_car_status(s);
@@ -2454,9 +2856,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (sscanf(line, "SPEED %d", &a) == 1) {
         s->speed_kmh = (uint16_t)a;
         if (s->bridge_enabled) {
-            uint16_t raw = (uint16_t)(s->speed_kmh * 100u);
-            uint8_t spd[7] = { 0, (uint8_t)(raw & 0xff), (uint8_t)(raw >> 8), 0, 0, 0, 0 };
-            vip_bridge_send_can_rx(s, 0x359, spd, sizeof(spd));
+            vip_bridge_send_can_kombi(s);
         } else {
             vip_send_speed_rpm(s);
         }
@@ -2464,9 +2864,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (sscanf(line, "RPM %d", &a) == 1) {
         s->rpm = (uint16_t)a;
         if (s->bridge_enabled) {
-            uint16_t raw = (uint16_t)(s->rpm * 4u);
-            uint8_t rpm[5] = { 0, 0, (uint8_t)(raw & 0xff), (uint8_t)(raw >> 8), 0 };
-            vip_bridge_send_can_rx(s, 0x35b, rpm, sizeof(rpm));
+            vip_bridge_send_can_rpm(s);
         } else {
             vip_send_speed_rpm(s);
         }
@@ -2491,8 +2889,8 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             s->cl_58s = (uint8_t)a;
         }
         if (s->bridge_enabled) {
-            uint8_t dim[3] = { s->cl_58s, s->cl_58d, s->light_sensor };
-            vip_bridge_send_can_rx(s, 0x635, dim, sizeof(dim));
+            vip_bridge_send_can_dim(s);
+            vip_bridge_send_can_ign(s);
         } else {
             vip_send_clamp_state(s);
             vip_send_car_status(s);
@@ -2504,8 +2902,8 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         s->cl_58d = (uint8_t)a;
         s->cl_58 = (s->cl_58d > 0 || s->cl_58s > 0) ? 1 : 0;
         if (s->bridge_enabled) {
-            uint8_t dim[3] = { s->cl_58s, s->cl_58d, s->light_sensor };
-            vip_bridge_send_can_rx(s, 0x635, dim, sizeof(dim));
+            vip_bridge_send_can_dim(s);
+            vip_bridge_send_can_ign(s);
         } else {
             vip_send_clamp_state(s);
             vip_send_car_status(s);
@@ -2517,8 +2915,8 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         s->cl_58s = (uint8_t)a;
         s->cl_58 = (s->cl_58d > 0 || s->cl_58s > 0) ? 1 : 0;
         if (s->bridge_enabled) {
-            uint8_t dim[3] = { s->cl_58s, s->cl_58d, s->light_sensor };
-            vip_bridge_send_can_rx(s, 0x635, dim, sizeof(dim));
+            vip_bridge_send_can_dim(s);
+            vip_bridge_send_can_ign(s);
         } else {
             vip_send_clamp_state(s);
             vip_send_car_status(s);
@@ -2529,8 +2927,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         if (a > 255) a = 255;
         s->light_sensor = (uint8_t)a;
         if (s->bridge_enabled) {
-            uint8_t dim[3] = { s->cl_58s, s->cl_58d, s->light_sensor };
-            vip_bridge_send_can_rx(s, 0x635, dim, sizeof(dim));
+            vip_bridge_send_can_dim(s);
         } else {
             vip_send_car_status(s);
         }
@@ -2539,7 +2936,13 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         if (a < 60) a = 60;
         if (a > 160) a = 160;
         s->batt_dv = (uint16_t)a;
-        if (!s->bridge_enabled) {
+        if (s->bridge_enabled) {
+            /* RH850 0x16124: mV = (ADCA0DR00 * 0x58F2) >> 12 */
+            uint16_t counts = (uint16_t)((((uint32_t)s->batt_dv * 100u) << 12) /
+                                         0x58f2u);
+            vip_bridge_send_adc(s, 0, counts);
+            vip_bridge_send_gpio_in(s, 8, 0, s->batt_dv >= 75);
+        } else {
             vip_send_battery_voltage(s);
             uint16_t batt_cv = (uint16_t)(s->batt_dv * 10u);
             uint8_t pa_batt[6] = {
@@ -2559,8 +2962,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         if (a > 77) a = 77;
         s->ext_temp_c = (int8_t)a;
         if (s->bridge_enabled) {
-            uint8_t kombi[8] = { 0, (uint8_t)((s->ext_temp_c + 50) * 2), 0, 0, 0, 0, 0, 0 };
-            vip_bridge_send_can_rx(s, 0x527, kombi, sizeof(kombi));
+            vip_bridge_send_can_kombi(s);
         } else {
             vip_send_car_status(s);
         }
@@ -2568,20 +2970,16 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (sscanf(line, "LANG %d %d", &a, &b) == 2) {
         s->can_lang_valid = a ? 1 : 0;
         s->can_lang_code = (uint8_t)(b & 0xff);
-        if (!s->bridge_enabled) {
+        if (s->bridge_enabled) {
+            vip_bridge_send_can_lang(s);
+        } else {
             vip_send_bem_car_info(s);
         }
         vip_notify_host(s, "OK LANG\n");
     } else if (sscanf(line, "DOORS %d", &a) == 1) {
         s->doors_mask = (uint8_t)a;
         if (s->bridge_enabled) {
-            uint8_t doors[7] = {
-                0,
-                (uint8_t)(s->doors_mask & 0x0fu),
-                (uint8_t)((s->doors_mask >> 4) & 0x0fu),
-                0, 0, 0, 0,
-            };
-            vip_bridge_send_can_rx(s, 0x651, doors, sizeof(doors));
+            vip_bridge_send_can_bsg(s);
         } else {
             /* IPCL(0x06, 0x0c) -> VMF(0xa2, 0x09): [4, fl, fr, rl, rr, trunk, hood] */
             uint8_t pl[7] = {
@@ -2600,8 +2998,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (sscanf(line, "HANDBRAKE %d", &a) == 1) {
         s->handbrake = (uint8_t)(a ? 1 : 0);
         if (s->bridge_enabled) {
-            uint8_t hb[8] = { 0, 0, (uint8_t)(s->handbrake ? 0x80u : 0x00u), 0, 0, 0, 0, 0 };
-            vip_bridge_send_can_rx(s, 0x497, hb, sizeof(hb));
+            vip_bridge_send_can_handbrake(s);
         } else {
             /* IPCL(0x06, 0x03) -> VMF(0xA2, 0x02): park-brake / handbrake flag (vipImage.bin 0x2d6e4) */
             uint8_t pl[2] = { s->handbrake, 0 };
@@ -2613,8 +3010,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         s->lights_mask = (uint8_t)a;
         s->handbrake = (uint8_t)(a ? 1 : 0);
         if (s->bridge_enabled) {
-            uint8_t hb[8] = { 0, 0, (uint8_t)(s->handbrake ? 0x80u : 0x00u), 0, 0, 0, 0, 0 };
-            vip_bridge_send_can_rx(s, 0x497, hb, sizeof(hb));
+            vip_bridge_send_can_handbrake(s);
         } else {
             /* IPCL(0x06, 0x03) -> VMF(0xa2, 0x02) */
             uint8_t pl[2] = { s->lights_mask, 0 };
@@ -2626,28 +3022,43 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         s->ops_sensors[1] = (uint8_t)(b & 0xff);
         s->ops_sensors[2] = (uint8_t)(c & 0xff);
         s->ops_sensors[3] = (uint8_t)(d & 0xff);
-        vip_send_ops_config(s);
+        if (s->bridge_enabled) {
+            /* PQ35 BAP PDC FSG_Setup (LSG 0x0A, FctId 0x0E) on CAN 0x6da */
+            uint8_t cfg[8] = {
+                0x42, (uint8_t)(0x80u | 0x0eu),
+                s->ops_sensors[0], s->ops_sensors[1],
+                s->ops_sensors[2], s->ops_sensors[3], 0, 0,
+            };
+            vip_bridge_send_can_rx(s, 0x6da, cfg, sizeof(cfg));
+        } else {
+            vip_send_ops_config(s);
+        }
         vip_notify_host(s, "OK OPS_CFG\n");
     } else if (sscanf(line, "OPS %d %d %d %d", &a, &b, &c, &d) == 4) {
-        /* IPCL(0x0c, 0x02) -> VMF(0x70, 0x01): 0x01=FRONT, 0x02=RIGHT, 0x03=REAR, 0x04=LEFT */
-        uint8_t front[5] = { 0x01, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
-        uint8_t rear[5]  = { 0x03, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
-        vip_enqueue_ipcl(s, 0x0c, 0x02, front, sizeof(front));
-        vip_enqueue_ipcl(s, 0x0c, 0x02, rear, sizeof(rear));
-        if (s->ops_sensors[2] > 0 || s->ops_sensors[3] > 0) {
-            uint8_t right[5] = { 0x02, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
-            uint8_t left[5]  = { 0x04, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
-            vip_enqueue_ipcl(s, 0x0c, 0x02, right, sizeof(right));
-            vip_enqueue_ipcl(s, 0x0c, 0x02, left, sizeof(left));
-        }
-        if (vip_is_ops_enabled(s)) {
-            bool all_clear = (a >= 250 && b >= 250 && c >= 250 && d >= 250);
-            if (all_clear) {
-                if (!(s->rev_gear && vip_is_rvc_coded(s))) {
-                    vip_send_popup_ack(s, 0, 0);
+        if (s->bridge_enabled) {
+            vip_bridge_send_can_ops(s, (uint8_t)a, (uint8_t)b,
+                                    (uint8_t)c, (uint8_t)d);
+        } else {
+            /* IPCL(0x0c, 0x02) -> VMF(0x70, 0x01): 0x01=FRONT, 0x02=RIGHT, 0x03=REAR, 0x04=LEFT */
+            uint8_t front[5] = { 0x01, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
+            uint8_t rear[5]  = { 0x03, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
+            vip_enqueue_ipcl(s, 0x0c, 0x02, front, sizeof(front));
+            vip_enqueue_ipcl(s, 0x0c, 0x02, rear, sizeof(rear));
+            if (s->ops_sensors[2] > 0 || s->ops_sensors[3] > 0) {
+                uint8_t right[5] = { 0x02, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
+                uint8_t left[5]  = { 0x04, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
+                vip_enqueue_ipcl(s, 0x0c, 0x02, right, sizeof(right));
+                vip_enqueue_ipcl(s, 0x0c, 0x02, left, sizeof(left));
+            }
+            if (vip_is_ops_enabled(s)) {
+                bool all_clear = (a >= 250 && b >= 250 && c >= 250 && d >= 250);
+                if (all_clear) {
+                    if (!(s->rev_gear && vip_is_rvc_coded(s))) {
+                        vip_send_popup_ack(s, 0, 0);
+                    }
+                } else if (s->popup_mode == 0) {
+                    vip_send_popup_ack(s, 1, 0);
                 }
-            } else if (s->popup_mode == 0) {
-                vip_send_popup_ack(s, 1, 0);
             }
         }
         vip_notify_host(s, "OK OPS\n");
@@ -2657,19 +3068,32 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         s->vehicle = (uint8_t)(c & 0xff);
         s->can_speed = (d == 2) ? 2 : 1;
         vip_set_part_num(s, arg1);
-        vip_send_vrm(s);
-        vip_send_hw_info(s);
-        vip_send_clamp_state(s);
-        vip_send_car_status(s);
-        vip_send_bem_car_info(s);
+        if (s->bridge_enabled) {
+            vip_bridge_push_vrm(s);
+        } else {
+            vip_send_vrm(s);
+            vip_send_hw_info(s);
+            vip_send_clamp_state(s);
+            vip_send_car_status(s);
+            vip_send_bem_car_info(s);
+        }
         vip_notify_host(s, "OK VRM\n");
     } else if (sscanf(line, "SPEAKERS %d", &a) == 1) {
         s->speakers = (a == 2) ? 2 : 4;
-        vip_send_speakers(s);
+        if (s->bridge_enabled) {
+            s->coding[2] = s->speakers;
+            vip_bridge_push_coding(s, true);
+        } else {
+            vip_send_speakers(s);
+        }
         vip_notify_host(s, "OK SPEAKERS\n");
     } else if (sscanf(line, "ENGMODE %d", &a) == 1) {
         s->eng_mode = a ? 1 : 0;
-        vip_send_eng_mode(s);
+        if (s->bridge_enabled) {
+            vip_bridge_push_engmode(s);
+        } else {
+            vip_send_eng_mode(s);
+        }
         vip_notify_host(s, "OK ENGMODE\n");
     } else if (!strncmp(line, "CODING ", 7) || !strncmp(line, "CODING_SYNC ", 12)) {
         bool live = (line[6] == ' ');
@@ -2685,30 +3109,56 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             vip_notify_host(s, "ERR CODING_INVALID\n");
         } else {
             vip_commit_coding_bytes(s, tmp, n);
-            if (live) {
+            if (s->bridge_enabled) {
+                vip_bridge_push_coding(s, live);
+            } else if (live) {
                 vip_send_coding(s);
             }
             vip_notify_host(s, live ? "OK CODING\n" : "OK CODING_SYNC\n");
         }
     } else if (sscanf(line, "AUX %d", &a) == 1) {
         s->aux_connected = a ? 1 : 0;
-        uint8_t pl[2] = { 0x82, s->aux_connected };
-        vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
+        if (s->bridge_enabled) {
+            /* Active-low P8_4 (0=plugged, 1=unplugged) */
+            vip_bridge_send_gpio_in(s, 8, 4, s->aux_connected == 0);
+        } else {
+            uint8_t pl[2] = { 0x82, s->aux_connected };
+            vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
+        }
         vip_notify_host(s, "OK AUX\n");
     } else if (sscanf(line, "ECALL %d", &a) == 1) {
         s->ecall_mute_pin = a ? 1 : 0;
-        uint8_t pl[2] = { 0x90, s->ecall_mute_pin };
-        vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
+        if (s->bridge_enabled) {
+            /* Active-low P8_1 (0=muted, 1=unmuted) */
+            vip_bridge_send_gpio_in(s, 8, 1, s->ecall_mute_pin == 0);
+        } else {
+            uint8_t pl[2] = { 0x90, s->ecall_mute_pin };
+            vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
+        }
         vip_notify_host(s, "OK ECALL\n");
     } else if (sscanf(line, "SAFECODE %d", &a) == 1) {
         s->safe_code_locked = a ? 1 : 0;
-        uint8_t pl[2] = { 0x01, s->safe_code_locked };
-        vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+        if (s->bridge_enabled) {
+            /* Forward SAFE/component-protection lock via CAN 0x651 b0 */
+            uint8_t cp[7] = { (uint8_t)(s->safe_code_locked ? 0x01u : 0x00u),
+                              0, 0, 0, 0, 0, 0 };
+            vip_bridge_send_can_rx(s, 0x651, cp, sizeof(cp));
+        } else {
+            uint8_t pl[2] = { 0x01, s->safe_code_locked };
+            vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+        }
         vip_notify_host(s, "OK SAFECODE\n");
     } else if (sscanf(line, "DELIVERY %d", &a) == 1) {
         s->delivery_mode = a ? 1 : 0;
-        uint8_t pl[2] = { 0x02, s->delivery_mode };
-        vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+        if (s->bridge_enabled) {
+            /* Adaptation Ch 2 (DataFlash block 0x00CD bit 0 = transport/delivery mode) */
+            uint8_t df_cd[7] = { 0x05, 0x03, 0x00, 0xcd, 0x00, 0x01,
+                                 (uint8_t)(s->delivery_mode ? 1 : 0) };
+            vip_bridge_send_ipcl(s, 0x0e, 0x01, df_cd, sizeof(df_cd));
+        } else {
+            uint8_t pl[2] = { 0x02, s->delivery_mode };
+            vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+        }
         vip_notify_host(s, "OK DELIVERY\n");
     } else if (sscanf(line, "ODO %d", &a) == 1) {
         if (a < 0) {
@@ -2718,43 +3168,92 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             a = 0xffffff;
         }
         s->odometer_km = (uint32_t)a;
-        vip_send_odometer(s);
+        if (s->bridge_enabled) {
+            vip_bridge_send_can_odo_time(s);
+            vip_bridge_send_can_units(s);
+        } else {
+            vip_send_odometer(s);
+        }
         vip_notify_host(s, "OK ODO\n");
     } else if (sscanf(line, "MFA %d %d %d %d", &a, &b, &c, &d) == 4) {
         int spd = (a < 0) ? 0 : (a > 600 ? 600 : a);
         int cons = (b < 0) ? 0 : (b > 999 ? 999 : b);
         int range_km = (c < 0) ? 0 : (c > 9999 ? 9999 : c);
         int trip_km = (d < 0) ? 0 : (d > 1000000 ? 1000000 : d);
-        uint16_t spd10 = (uint16_t)(spd * 10);
-        uint16_t cons10 = (uint16_t)(cons * 10);
-        uint32_t trip10 = (uint32_t)trip_km * 10u;
-        uint32_t mins = (spd > 0) ? (uint32_t)(((uint64_t)trip_km * 60u) / (uint32_t)spd) : 0u;
-        uint8_t range_pl[7] = {
-            0x53,
-            (uint8_t)((range_km >> 8) & 0xff), (uint8_t)(range_km & 0xff),
-            0xff, 0xff, 0x00, 0x00,
-        };
-        uint8_t mfa_pl[19] = {
-            0x56,
-            (uint8_t)((cons10 >> 8) & 0xff), (uint8_t)(cons10 & 0xff),
-            0x00, 0x00,
-            0x00, 0x00,
-            (uint8_t)((trip10 >> 24) & 0xff), (uint8_t)((trip10 >> 16) & 0xff),
-            (uint8_t)((trip10 >> 8) & 0xff),  (uint8_t)(trip10 & 0xff),
-            (uint8_t)((mins >> 24) & 0xff),   (uint8_t)((mins >> 16) & 0xff),
-            (uint8_t)((mins >> 8) & 0xff),    (uint8_t)(mins & 0xff),
-            (uint8_t)((spd10 >> 8) & 0xff),   (uint8_t)(spd10 & 0xff),
-            0x00, 0x00,
-        };
-        vip_enqueue_ipcl(s, 0x0c, 0x02, range_pl, sizeof(range_pl));
-        vip_enqueue_ipcl(s, 0x0c, 0x02, mfa_pl, sizeof(mfa_pl));
+        if (s->bridge_enabled) {
+            vip_bridge_send_can_mfa(s, (uint16_t)(spd * 10), (uint16_t)(cons * 10),
+                                    (uint16_t)range_km, (uint32_t)trip_km * 10u);
+        } else {
+            uint16_t spd10 = (uint16_t)(spd * 10);
+            uint16_t cons10 = (uint16_t)(cons * 10);
+            uint32_t trip10 = (uint32_t)trip_km * 10u;
+            uint32_t mins = (spd > 0) ? (uint32_t)(((uint64_t)trip_km * 60u) / (uint32_t)spd) : 0u;
+            uint8_t range_pl[7] = {
+                0x53,
+                (uint8_t)((range_km >> 8) & 0xff), (uint8_t)(range_km & 0xff),
+                0xff, 0xff, 0x00, 0x00,
+            };
+            uint8_t mfa_pl[19] = {
+                0x56,
+                (uint8_t)((cons10 >> 8) & 0xff), (uint8_t)(cons10 & 0xff),
+                0x00, 0x00,
+                0x00, 0x00,
+                (uint8_t)((trip10 >> 24) & 0xff), (uint8_t)((trip10 >> 16) & 0xff),
+                (uint8_t)((trip10 >> 8) & 0xff),  (uint8_t)(trip10 & 0xff),
+                (uint8_t)((mins >> 24) & 0xff),   (uint8_t)((mins >> 16) & 0xff),
+                (uint8_t)((mins >> 8) & 0xff),    (uint8_t)(mins & 0xff),
+                (uint8_t)((spd10 >> 8) & 0xff),   (uint8_t)(spd10 & 0xff),
+                0x00, 0x00,
+            };
+            vip_enqueue_ipcl(s, 0x0c, 0x02, range_pl, sizeof(range_pl));
+            vip_enqueue_ipcl(s, 0x0c, 0x02, mfa_pl, sizeof(mfa_pl));
+        }
         vip_notify_host(s, "OK MFA\n");
     } else if (sscanf(line, "CLIMATE %d %d %d %d", &a, &b, &c, &d) == 4) {
-        uint8_t pl[5] = { 0x01, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
-        vip_enqueue_ipcl(s, 0x0c, 0x04, pl, sizeof(pl));
+        if (s->bridge_enabled) {
+            vip_bridge_send_can_climate(s, (uint8_t)a, (uint8_t)b,
+                                        (uint8_t)c, (uint8_t)d);
+        } else {
+            uint8_t pl[5] = { 0x01, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d };
+            vip_enqueue_ipcl(s, 0x0c, 0x04, pl, sizeof(pl));
+        }
         vip_notify_host(s, "OK CLIMATE\n");
     } else if (sscanf(line, "SWC %63s", arg1) == 1) {
-        if (!strcmp(arg1, "VOL+")) {
+        if (s->bridge_enabled) {
+            uint8_t mfl = 0x00;
+            if (!strcmp(arg1, "VOL+")) {
+                mfl = 0x06;
+            } else if (!strcmp(arg1, "VOL-")) {
+                mfl = 0x07;
+            } else if (!strcmp(arg1, "MUTE")) {
+                mfl = 0x2a;
+            } else if (!strcmp(arg1, "NEXT") || !strcmp(arg1, "SEEK+") ||
+                       !strcmp(arg1, "UP")) {
+                mfl = 0x02;
+            } else if (!strcmp(arg1, "PREV") || !strcmp(arg1, "SEEK-") ||
+                       !strcmp(arg1, "DOWN")) {
+                mfl = 0x03;
+            } else if (!strcmp(arg1, "OK") || !strcmp(arg1, "TUNE_OK")) {
+                mfl = 0x01;
+            } else if (!strcmp(arg1, "PHONE")) {
+                mfl = 0x1a;
+            } else if (!strcmp(arg1, "VOICE")) {
+                mfl = 0x2b;
+            }
+            if (mfl != 0x00) {
+                vip_bridge_send_can_swc(s, mfl);
+                if (s->bridge_swc_timer) {
+                    timer_mod(s->bridge_swc_timer,
+                              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 120);
+                }
+            } else {
+                uint8_t code = vip_button_code(s, arg1);
+                if (code > 0) {
+                    vip_enqueue_key(s, code, 1);
+                    vip_enqueue_key(s, code, 0);
+                }
+            }
+        } else if (!strcmp(arg1, "VOL+")) {
             vip_send_swc_key(s, 0x57);
         } else if (!strcmp(arg1, "VOL-")) {
             vip_send_swc_key(s, 0x58);
@@ -2770,12 +3269,23 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         vip_notify_host(s, "OK SWC\n");
     } else if (sscanf(line, "TIME %d %d %d %d %d %d",
                       &a, &b, &c, &d, &e, &f) == 6) {
-        /* IPCL(0x06, 0x07) -> VMF(0x10, 0x06): pwr_agent_vmf_rcv_network_rtc */
-        uint8_t pl[7] = {
-            (uint8_t)(a - 2000), (uint8_t)b, (uint8_t)c,
-            (uint8_t)d, (uint8_t)e, (uint8_t)f, 0
-        };
-        vip_enqueue_ipcl(s, 0x06, 0x07, pl, sizeof(pl));
+        s->can_time_year = (uint8_t)((a >= 2000 ? a - 2000 : 0) & 0x7f);
+        s->can_time_month = (uint8_t)(b & 0x0f);
+        s->can_time_day = (uint8_t)(c & 0x1f);
+        s->can_time_hour = (uint8_t)(d & 0x1f);
+        s->can_time_min = (uint8_t)(e & 0x3f);
+        s->can_time_sec = (uint8_t)(f & 0x3f);
+        if (s->bridge_enabled) {
+            vip_bridge_send_can_odo_time(s);
+            vip_bridge_send_can_units(s);
+        } else {
+            /* IPCL(0x06, 0x07) -> VMF(0x10, 0x06): pwr_agent_vmf_rcv_network_rtc */
+            uint8_t pl[7] = {
+                s->can_time_year, (uint8_t)b, (uint8_t)c,
+                (uint8_t)d, (uint8_t)e, (uint8_t)f, 0
+            };
+            vip_enqueue_ipcl(s, 0x06, 0x07, pl, sizeof(pl));
+        }
         vip_notify_host(s, "OK TIME\n");
     } else if (!strncmp(line, "TUNER ", 6)) {
         char ps_buf[32] = {0};
@@ -2794,7 +3304,11 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             } else {
                 vip_update_rds_from_freq(s);
             }
-            vip_send_tuner_status(s);
+            if (s->bridge_enabled) {
+                vip_bridge_send_tuner_set(s);
+            } else {
+                vip_send_tuner_status(s);
+            }
             vip_notify_host(s, "OK TUNER\n");
         } else {
             vip_notify_host(s, "ERR TUNER\n");
@@ -2818,12 +3332,17 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             int plen = 0;
             if (vip_parse_hex_frame_bytes(line + 8 + consumed, &frame[4],
                                           (int)sizeof(frame) - 4, &plen)) {
-                uint16_t mlen = (uint16_t)(4 + plen);
-                frame[0] = (uint8_t)((mlen >> 8) & 0xff);
-                frame[1] = (uint8_t)(mlen & 0xff);
-                frame[2] = (uint8_t)grp;
-                frame[3] = (uint8_t)sub;
-                vip_handle_host_frame(s, frame, mlen);
+                if (s->bridge_enabled) {
+                    vip_bridge_send_ipcl(s, (uint8_t)grp, (uint8_t)sub,
+                                         &frame[4], (uint16_t)plen);
+                } else {
+                    uint16_t mlen = (uint16_t)(4 + plen);
+                    frame[0] = (uint8_t)((mlen >> 8) & 0xff);
+                    frame[1] = (uint8_t)(mlen & 0xff);
+                    frame[2] = (uint8_t)grp;
+                    frame[3] = (uint8_t)sub;
+                    vip_handle_host_frame(s, frame, mlen);
+                }
                 vip_notify_host(s, "OK HOSTCMD\n");
             } else {
                 vip_notify_host(s, "ERR HOSTCMD\n");
@@ -3099,6 +3618,10 @@ static void vip_realize(SSIPeripheral *dev, Error **errp)
 
     s->bridge_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
                                    vip_bridge_watchdog_cb, s);
+    s->bridge_can_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                       vip_bridge_can_timer_cb, s);
+    s->bridge_swc_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                       vip_bridge_swc_timer_cb, s);
     s->bridge_enabled = (qemu_chr_fe_get_driver(&s->bridge_chr) != NULL);
     if (s->bridge_enabled) {
         qemu_chr_fe_set_handlers(&s->bridge_chr, vip_bridge_can_receive,
@@ -3118,6 +3641,21 @@ static void vip_reset_hold(Object *obj, ResetType type)
     if (s->bridge_timer) {
         timer_del(s->bridge_timer);
     }
+    if (s->bridge_can_timer) {
+        timer_del(s->bridge_can_timer);
+    }
+    if (s->bridge_swc_timer) {
+        timer_del(s->bridge_swc_timer);
+    }
+    s->bridge_swc_cnt = 0;
+    s->bridge_boot_phase = 0;
+    s->can_time_year = 26;
+    s->can_time_month = 1;
+    s->can_time_day = 1;
+    s->can_time_hour = 12;
+    s->can_time_min = 0;
+    s->can_time_sec = 0;
+    s->time_24h = 0;
     s->pwr_btn_down = false;
     s->pwr_reboot_fired = false;
     s->held_keys_mask = 0;
@@ -3317,6 +3855,14 @@ static const VMStateDescription vmstate_rcd330_vip = {
         VMSTATE_INT32(bridge_tx_head, Rcd330VipState),
         VMSTATE_INT32(bridge_tx_tail, Rcd330VipState),
         VMSTATE_INT32(bridge_tx_count, Rcd330VipState),
+        VMSTATE_UINT8(bridge_swc_cnt, Rcd330VipState),
+        VMSTATE_UINT8(can_time_year, Rcd330VipState),
+        VMSTATE_UINT8(can_time_month, Rcd330VipState),
+        VMSTATE_UINT8(can_time_day, Rcd330VipState),
+        VMSTATE_UINT8(can_time_hour, Rcd330VipState),
+        VMSTATE_UINT8(can_time_min, Rcd330VipState),
+        VMSTATE_UINT8(can_time_sec, Rcd330VipState),
+        VMSTATE_UINT8(time_24h, Rcd330VipState),
         VMSTATE_END_OF_LIST()
     }
 };

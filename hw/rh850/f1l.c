@@ -348,6 +348,18 @@ static void rh850_f1l_init(MachineState *machine)
         sysbus_connect_irq(port_sbd, 0,
                            qdev_get_gpio_in(DEVICE(&s->intc),
                                             RH850_F1L_INTP9_IRQ));
+        sysbus_connect_irq(port_sbd, 1,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_INTP_PWR_IRQ));
+        sysbus_connect_irq(port_sbd, 2,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_INTP_KL30_IRQ));
+        sysbus_connect_irq(port_sbd, 3,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_INTP_VOLA_IRQ));
+        sysbus_connect_irq(port_sbd, 4,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_INTP_VOLB_IRQ));
     }
 
     /* Minimal Board Peripherals (RSCAN0, RIIC0, ADCA0, TAU, WDTA0) */

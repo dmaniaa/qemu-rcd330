@@ -147,6 +147,50 @@ static void bridge_handle_can_rx(RH850F1LCsihDmacState *s,
     rh850_f1l_rscan_inject_frame(s->periph, can_id, payload + 5, dlc);
 }
 
+static void bridge_handle_adc_set(RH850F1LCsihDmacState *s,
+                                  const uint8_t *payload, uint16_t len)
+{
+    uint8_t ch;
+    uint16_t counts;
+
+    if (!s->periph || len < 3) {
+        return;
+    }
+    ch = payload[0];
+    counts = lduw_le_p(payload + 1);
+    rh850_f1l_adca_set_channel(s->periph, ch, counts);
+}
+
+static void bridge_handle_gpio_in(RH850F1LCsihDmacState *s,
+                                  const uint8_t *payload, uint16_t len)
+{
+    if (!s->port || len < 3) {
+        return;
+    }
+    rh850_f1l_port_set_input(s->port, payload[0], payload[1], payload[2] != 0);
+}
+
+static void bridge_handle_vol_step(RH850F1LCsihDmacState *s,
+                                   const uint8_t *payload, uint16_t len)
+{
+    if (!s->port || len < 1) {
+        return;
+    }
+    rh850_f1l_port_queue_vol_steps(s->port, (int8_t)payload[0]);
+}
+
+static void bridge_handle_tuner_set(RH850F1LCsihDmacState *s,
+                                    const uint8_t *payload, uint16_t len)
+{
+    uint16_t freq;
+
+    if (!s->periph || len < 12) {
+        return;
+    }
+    freq = lduw_le_p(payload);
+    rh850_f1l_tuner_set(s->periph, freq, payload[2], payload[3], payload + 4);
+}
+
 static int bridge_chr_can_read(void *opaque)
 {
     RH850F1LCsihDmacState *s = opaque;
@@ -197,6 +241,18 @@ static void bridge_chr_read(void *opaque, const uint8_t *buf, int size)
                 break;
             case VIP_BRIDGE_CAN_RX:
                 bridge_handle_can_rx(s, payload, plen);
+                break;
+            case VIP_BRIDGE_ADC_SET:
+                bridge_handle_adc_set(s, payload, plen);
+                break;
+            case VIP_BRIDGE_GPIO_IN:
+                bridge_handle_gpio_in(s, payload, plen);
+                break;
+            case VIP_BRIDGE_VOL_STEP:
+                bridge_handle_vol_step(s, payload, plen);
+                break;
+            case VIP_BRIDGE_TUNER_SET:
+                bridge_handle_tuner_set(s, payload, plen);
                 break;
             default:
                 break;

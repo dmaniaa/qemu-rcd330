@@ -179,13 +179,100 @@ void rh850_f1l_port_set_input(DeviceState *dev, int group, int bit, bool level)
         s->regs[(0x0200 + group * 4) / 2] &= ~mask;
     }
 
-    /* P10_14 rising edge triggers INTP9 (EIINT ch 141) */
+    /* P10_14 rising edge triggers INTP9 (EIINT ch 141, SPI CS deassert) */
     if (group == 10 && bit == 14) {
         bool prev = s->last_cs_level;
         s->last_cs_level = level;
         if (!prev && level) {
             qemu_irq_pulse(s->intp9_irq);
         }
+    } else if (group == 0 && bit == 6) {
+        /* P0_6 falling edge triggers EIINT ch 31 (power button press) */
+        bool prev = s->last_pwr_level;
+        s->last_pwr_level = level;
+        if (prev && !level) {
+            qemu_irq_pulse(s->intp_pwr_irq);
+        }
+    } else if (group == 8 && bit == 0) {
+        /* P8_0 falling edge triggers EIINT ch 35 (KL30 battery drop) */
+        bool prev = s->last_kl30_level;
+        s->last_kl30_level = level;
+        if (prev && !level) {
+            qemu_irq_pulse(s->intp_kl30_irq);
+        }
+    } else if (group == 10 && bit == 9) {
+        /* P10_9 both edges trigger EIINT ch 6 (volume encoder A) */
+        bool prev = s->last_vol_a_level;
+        s->last_vol_a_level = level;
+        if (prev != level) {
+            qemu_irq_pulse(s->intp_vol_a_irq);
+        }
+    } else if (group == 10 && bit == 10) {
+        /* P10_10 both edges trigger EIINT ch 7 (volume encoder B) */
+        bool prev = s->last_vol_b_level;
+        s->last_vol_b_level = level;
+        if (prev != level) {
+            qemu_irq_pulse(s->intp_vol_b_irq);
+        }
+    }
+}
+
+static void f1l_port_vol_step_cb(void *opaque)
+{
+    RH850F1LPortState *s = opaque;
+
+    if (!s->vol_mid_phase) {
+        if (s->vol_pending_steps == 0) {
+            return;
+        }
+        s->vol_cur_dir = (s->vol_pending_steps > 0) ? 1 : -1;
+        /* Half-step 1: move from resting (00/11) to intermediate (01/10) */
+        if (s->vol_cur_dir > 0) {
+            /* VOL UP (CW): toggle B (P10_10) first -> ch 7 */
+            rh850_f1l_port_set_input(DEVICE(s), 10, 10, !s->last_vol_b_level);
+        } else {
+            /* VOL DOWN (CCW): toggle A (P10_9) first -> ch 6 */
+            rh850_f1l_port_set_input(DEVICE(s), 10, 9, !s->last_vol_a_level);
+        }
+        s->vol_mid_phase = true;
+        timer_mod(s->vol_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 3);
+    } else {
+        /* Half-step 2: complete detent into opposite resting state (11/00) */
+        if (s->vol_cur_dir > 0) {
+            /* VOL UP (CW): toggle A (P10_9) -> ch 6 -> DAT_ram_fede9e94++ */
+            rh850_f1l_port_set_input(DEVICE(s), 10, 9, !s->last_vol_a_level);
+        } else {
+            /* VOL DOWN (CCW): toggle B (P10_10) -> ch 7 -> DAT_ram_fede9e95++ */
+            rh850_f1l_port_set_input(DEVICE(s), 10, 10, !s->last_vol_b_level);
+        }
+        s->vol_mid_phase = false;
+        if ((s->vol_cur_dir > 0 && s->vol_pending_steps > 0) ||
+            (s->vol_cur_dir < 0 && s->vol_pending_steps < 0)) {
+            s->vol_pending_steps -= s->vol_cur_dir;
+        }
+        if (s->vol_pending_steps != 0) {
+            timer_mod(s->vol_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 3);
+        }
+    }
+}
+
+void rh850_f1l_port_queue_vol_steps(DeviceState *dev, int8_t steps)
+{
+    RH850F1LPortState *s = RH850_F1L_PORT(dev);
+    bool was_idle;
+
+    if (steps == 0) {
+        return;
+    }
+    was_idle = (!s->vol_mid_phase && s->vol_pending_steps == 0);
+    s->vol_pending_steps += steps;
+    if (s->vol_pending_steps > 64) {
+        s->vol_pending_steps = 64;
+    } else if (s->vol_pending_steps < -64) {
+        s->vol_pending_steps = -64;
+    }
+    if (was_idle && s->vol_timer) {
+        f1l_port_vol_step_cb(s);
     }
 }
 
@@ -193,6 +280,13 @@ static void f1l_port_reset_hold(Object *obj, ResetType type)
 {
     RH850F1LPortState *s = RH850_F1L_PORT(obj);
     int i;
+
+    if (s->vol_timer) {
+        timer_del(s->vol_timer);
+    }
+    s->vol_pending_steps = 0;
+    s->vol_cur_dir = 0;
+    s->vol_mid_phase = false;
 
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->input_mask, 0, sizeof(s->input_mask));
@@ -203,19 +297,33 @@ static void f1l_port_reset_hold(Object *obj, ResetType type)
         s->regs[(0x0300 + i * 4) / 2] = 0xffff;
     }
 
-    /* P8_0 (KL30 power-good) HIGH, P9_3 (REV) HIGH (forward), P10_15/14 HIGH */
-    s->regs[0x0220 / 2] = (1u << 0);
-    s->input_mask[8] = (1u << 0);
-    s->input_val[8] = (1u << 0);
+    /* P0_6 (power button, active-low) HIGH (released) */
+    s->regs[0x0200 / 2] = (1u << 6);
+    s->input_mask[0] = (1u << 6);
+    s->input_val[0] = (1u << 6);
+
+    /* P8_0 (KL30 OK), P8_1 (eCall mute, active-low), P8_4 (AUX, active-low) HIGH */
+    s->regs[0x0220 / 2] = (1u << 0) | (1u << 1) | (1u << 4);
+    s->input_mask[8] = (1u << 0) | (1u << 1) | (1u << 4);
+    s->input_val[8] = (1u << 0) | (1u << 1) | (1u << 4);
+
+    /* P9_3 (REV) HIGH (forward) */
     s->regs[0x0024 / 2] = (1u << 3);
     s->regs[0x0224 / 2] = (1u << 3);
+
+    /* P10_9/10 (vol encoder) LOW (00), P10_14 (CS) & P10_15 (SRQ) HIGH */
     s->regs[0x0028 / 2] = (1u << 15);
     s->regs[0x0228 / 2] = (1u << 14) | (1u << 15);
-    s->input_mask[10] = (1u << 14);
+    s->input_mask[10] = (1u << 9) | (1u << 10) | (1u << 14);
     s->input_val[10] = (1u << 14);
+
     s->last_srq_level = true;
     s->last_rev_level = true;
     s->last_cs_level = true;
+    s->last_pwr_level = true;
+    s->last_kl30_level = true;
+    s->last_vol_a_level = false;
+    s->last_vol_b_level = false;
 }
 
 static void f1l_port_realize(DeviceState *dev, Error **errp)
@@ -223,18 +331,42 @@ static void f1l_port_realize(DeviceState *dev, Error **errp)
     RH850F1LPortState *s = RH850_F1L_PORT(dev);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
+    s->vol_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, f1l_port_vol_step_cb, s);
     memory_region_init_io(&s->mmio, OBJECT(s), &f1l_port_ops, s,
                           TYPE_RH850_F1L_PORT, RH850_F1L_PORT_SIZE);
     sysbus_init_mmio(sbd, &s->mmio);
-    sysbus_init_irq(sbd, &s->intp9_irq);
+    sysbus_init_irq(sbd, &s->intp9_irq);      /* 0 -> EIINT ch 141 */
+    sysbus_init_irq(sbd, &s->intp_pwr_irq);   /* 1 -> EIINT ch 31 */
+    sysbus_init_irq(sbd, &s->intp_kl30_irq);  /* 2 -> EIINT ch 35 */
+    sysbus_init_irq(sbd, &s->intp_vol_a_irq); /* 3 -> EIINT ch 6 */
+    sysbus_init_irq(sbd, &s->intp_vol_b_irq); /* 4 -> EIINT ch 7 */
     qdev_init_gpio_out_named(dev, &s->srq_out, "srq", 1);
     qdev_init_gpio_out_named(dev, &s->rev_out, "rev", 1);
+}
+
+static void f1l_port_finalize(Object *obj)
+{
+    RH850F1LPortState *s = RH850_F1L_PORT(obj);
+    if (s->vol_timer) {
+        timer_free(s->vol_timer);
+        s->vol_timer = NULL;
+    }
+}
+
+static int f1l_port_post_load(void *opaque, int version_id)
+{
+    RH850F1LPortState *s = opaque;
+    if ((s->vol_pending_steps != 0 || s->vol_mid_phase) && s->vol_timer) {
+        timer_mod(s->vol_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 3);
+    }
+    return 0;
 }
 
 static const VMStateDescription vmstate_f1l_port = {
     .name = TYPE_RH850_F1L_PORT,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = f1l_port_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, RH850F1LPortState, RH850_F1L_PORT_SIZE / 2),
         VMSTATE_UINT16_ARRAY(input_mask, RH850F1LPortState,
@@ -244,6 +376,13 @@ static const VMStateDescription vmstate_f1l_port = {
         VMSTATE_BOOL(last_srq_level, RH850F1LPortState),
         VMSTATE_BOOL(last_rev_level, RH850F1LPortState),
         VMSTATE_BOOL(last_cs_level, RH850F1LPortState),
+        VMSTATE_BOOL(last_pwr_level, RH850F1LPortState),
+        VMSTATE_BOOL(last_kl30_level, RH850F1LPortState),
+        VMSTATE_BOOL(last_vol_a_level, RH850F1LPortState),
+        VMSTATE_BOOL(last_vol_b_level, RH850F1LPortState),
+        VMSTATE_INT32(vol_pending_steps, RH850F1LPortState),
+        VMSTATE_INT8(vol_cur_dir, RH850F1LPortState),
+        VMSTATE_BOOL(vol_mid_phase, RH850F1LPortState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -488,6 +627,50 @@ static void f1l_riic_schedule_irq(RH850F1LPeriphState *s, uint8_t mask)
     qemu_bh_schedule(s->riic_bh);
 }
 
+static void f1l_riic_prepare_saf775x_rx(RH850F1LPeriphState *s)
+{
+    memset(s->riic_rx_buf, 0, sizeof(s->riic_rx_buf));
+    s->riic_rx_pos = 0;
+    s->riic_rx_len = 0;
+
+    /* Virtual NXP SAF775x (7-bit I2C addr 0x63) responder */
+    if (s->riic_cur_addr != 0x63) {
+        return;
+    }
+
+    if (s->riic_tx_len >= 2) {
+        uint8_t cmd0 = s->riic_tx_buf[0];
+        uint8_t cmd1 = s->riic_tx_buf[1];
+        if (cmd0 == 0x20 || cmd0 == 0x21) {
+            /* Tuner quality / signal status read: locked + signal level */
+            s->riic_rx_buf[0] = 0x00;
+            s->riic_rx_buf[1] = s->tuner_signal;
+            s->riic_rx_buf[2] = 0x00;
+            s->riic_rx_buf[3] = 0x00;
+            s->riic_rx_buf[4] = 0x00;
+            s->riic_rx_buf[5] = 0x00;
+            s->riic_rx_len = 6;
+        } else if (cmd0 == 0x22 && cmd1 == 0x00) {
+            /* RDS PS block read */
+            memcpy(s->riic_rx_buf, s->tuner_rds_ps, 8);
+            s->riic_rx_len = 8;
+        }
+    }
+}
+
+void rh850_f1l_tuner_set(DeviceState *dev, uint16_t freq, uint8_t band,
+                         uint8_t signal, const uint8_t rds_ps[8])
+{
+    RH850F1LPeriphState *s = RH850_F1L_PERIPH(dev);
+
+    s->tuner_freq = freq;
+    s->tuner_band = band;
+    s->tuner_signal = signal;
+    if (rds_ps) {
+        memcpy(s->tuner_rds_ps, rds_ps, 8);
+    }
+}
+
 static uint64_t f1l_riic_read(void *opaque, hwaddr addr, unsigned size)
 {
     RH850F1LPeriphState *s = opaque;
@@ -499,6 +682,12 @@ static uint64_t f1l_riic_read(void *opaque, hwaddr addr, unsigned size)
     }
 
     if (word_off == RIIC_ICDRR) {
+        uint8_t rx_byte = 0x00;
+        if (s->riic_rx_dummy) {
+            s->riic_rx_dummy = false;
+        } else if (s->riic_rx_pos < s->riic_rx_len) {
+            rx_byte = s->riic_rx_buf[s->riic_rx_pos++];
+        }
         /* Clear RDRF on read; if still in read mode & bus busy, queue next byte */
         s->riic_regs[RIIC_ICSR2 / 4] &= ~RIIC_ICSR2_RDRF;
         if (s->riic_read_mode &&
@@ -506,7 +695,7 @@ static uint64_t f1l_riic_read(void *opaque, hwaddr addr, unsigned size)
             s->riic_regs[RIIC_ICSR2 / 4] |= RIIC_ICSR2_RDRF;
             f1l_riic_schedule_irq(s, 0x02); /* RI */
         }
-        return 0x00;
+        return rx_byte;
     }
 
     val = s->riic_regs[word_off / 4];
@@ -539,6 +728,10 @@ static void f1l_riic_write(void *opaque, hwaddr addr, uint64_t val,
             s->riic_regs[RIIC_ICSR2 / 4] = RIIC_ICSR2_TDRE;
             s->riic_awaiting_addr = false;
             s->riic_read_mode = false;
+            s->riic_rx_dummy = false;
+            s->riic_tx_len = 0;
+            s->riic_rx_pos = 0;
+            s->riic_rx_len = 0;
         }
         break;
 
@@ -549,6 +742,11 @@ static void f1l_riic_write(void *opaque, hwaddr addr, uint64_t val,
             s->riic_regs[RIIC_ICSR2 / 4] |= RIIC_ICSR2_START | RIIC_ICSR2_TDRE;
             s->riic_awaiting_addr = true;
             s->riic_read_mode = false;
+            s->riic_rx_dummy = false;
+            if (v & RIIC_ICCR2_ST) {
+                /* Fresh START resets TX subaddress buffer; RS keeps it for Read */
+                s->riic_tx_len = 0;
+            }
             f1l_riic_schedule_irq(s, 0x04); /* TI */
         } else if (v & RIIC_ICCR2_SP) {
             s->riic_regs[RIIC_ICCR2 / 4] =
@@ -559,6 +757,7 @@ static void f1l_riic_write(void *opaque, hwaddr addr, uint64_t val,
                 RIIC_ICSR2_STOP;
             s->riic_awaiting_addr = false;
             s->riic_read_mode = false;
+            s->riic_rx_dummy = false;
             f1l_riic_schedule_irq(s, 0x01); /* EE (STOP) */
         } else {
             s->riic_regs[RIIC_ICCR2 / 4] = v;
@@ -574,13 +773,19 @@ static void f1l_riic_write(void *opaque, hwaddr addr, uint64_t val,
         s->riic_regs[RIIC_ICDRT / 4] = v & 0xffu;
         if (s->riic_awaiting_addr) {
             s->riic_awaiting_addr = false;
+            s->riic_cur_addr = (uint8_t)((v >> 1) & 0x7fu);
             if (v & 1u) {
                 /* Master Read address -> immediate ACK + RX byte ready */
                 s->riic_read_mode = true;
+                s->riic_rx_dummy = true;
+                f1l_riic_prepare_saf775x_rx(s);
                 s->riic_regs[RIIC_ICSR2 / 4] |= RIIC_ICSR2_RDRF;
                 f1l_riic_schedule_irq(s, 0x02); /* RI */
                 break;
             }
+            s->riic_tx_len = 0;
+        } else if (s->riic_tx_len < sizeof(s->riic_tx_buf)) {
+            s->riic_tx_buf[s->riic_tx_len++] = (uint8_t)(v & 0xffu);
         }
         /* Master Write byte -> immediate ACK + TDRE/TEND */
         s->riic_regs[RIIC_ICSR2 / 4] |= RIIC_ICSR2_TDRE | RIIC_ICSR2_TEND;
@@ -611,16 +816,24 @@ static void f1l_adca_populate_results(RH850F1LPeriphState *s)
 {
     int i;
     /* 16-bit data registers DR00..DR15 at +0x100..+0x11E (two per 32-bit word) */
-    for (i = 0; i < 4; i++) {
-        /* Channels 0..7: nominal 12.6V battery reading ((0x08DA * 0x58F2) >> 12 = 12600 mV) */
-        s->adca_regs[(0x100 + i * 4) / 4] = 0x08da08dau;
-    }
-    for (i = 4; i < 8; i++) {
-        /* Channels 8..15: nominal mic/aux reading (0x0200) */
-        s->adca_regs[(0x100 + i * 4) / 4] = 0x02000200u;
+    for (i = 0; i < 8; i++) {
+        s->adca_regs[(0x100 + i * 4) / 4] =
+            (uint32_t)s->adca_ch[i * 2] |
+            ((uint32_t)s->adca_ch[i * 2 + 1] << 16);
     }
     /* Clear scan group status busy bits (SGSTR @ +0x308) */
     s->adca_regs[0x308 / 4] = 0;
+}
+
+void rh850_f1l_adca_set_channel(DeviceState *dev, uint8_t ch, uint16_t counts)
+{
+    RH850F1LPeriphState *s = RH850_F1L_PERIPH(dev);
+
+    if (ch >= ARRAY_SIZE(s->adca_ch)) {
+        return;
+    }
+    s->adca_ch[ch] = counts & 0x0fffu;
+    f1l_adca_populate_results(s);
 }
 
 static uint64_t f1l_adca_read(void *opaque, hwaddr addr, unsigned size)
@@ -901,15 +1114,36 @@ static void f1l_periph_reset_hold(Object *obj, ResetType type)
         s->rscan_regs[(0x00d8 + i * 4) / 4] = 0x01; /* RFSTS[i]: RFEMP=1 */
     }
 
-    /* RIIC0 reset defaults */
+    /* RIIC0 + virtual SAF775x reset defaults */
     memset(s->riic_regs, 0, sizeof(s->riic_regs));
     s->riic_regs[RIIC_ICSR2 / 4] = RIIC_ICSR2_TDRE;
     s->riic_awaiting_addr = false;
     s->riic_read_mode = false;
+    s->riic_rx_dummy = false;
     s->riic_pending_irq_mask = 0;
+    s->riic_cur_addr = 0;
+    memset(s->riic_tx_buf, 0, sizeof(s->riic_tx_buf));
+    s->riic_tx_len = 0;
+    memset(s->riic_rx_buf, 0, sizeof(s->riic_rx_buf));
+    s->riic_rx_pos = 0;
+    s->riic_rx_len = 0;
+    s->tuner_freq = 9580;
+    s->tuner_band = 0;
+    s->tuner_signal = 0x80;
+    memcpy(s->tuner_rds_ps, "RCD 330 ", 8);
 
     /* ADCA0, TAU, WDTA0 */
     memset(s->adca_regs, 0, sizeof(s->adca_regs));
+    /* Ch 0: nominal 12.6V battery reading ((0x08DA * 0x58F2) >> 12 = 12600 mV) */
+    s->adca_ch[0] = 0x08dau;
+    /* Ch 1..3: NTC thermistors at +25 C ((0x060D * 0xCE4) >> 12 = 1248 mV) */
+    s->adca_ch[1] = 0x060du;
+    s->adca_ch[2] = 0x060du;
+    s->adca_ch[3] = 0x060du;
+    /* Ch 4..15: nominal mic/aux/spare readings (0x0200) */
+    for (i = 4; i < 16; i++) {
+        s->adca_ch[i] = 0x0200u;
+    }
     f1l_adca_populate_results(s);
     memset(s->taud_regs, 0, sizeof(s->taud_regs));
     memset(s->taub_regs, 0, sizeof(s->taub_regs));
@@ -968,6 +1202,15 @@ static int f1l_periph_post_load(void *opaque, int version_id)
     if (s->rscan_fifo_count > RH850_F1L_RSCAN_FIFO_DEPTH) {
         s->rscan_fifo_count = RH850_F1L_RSCAN_FIFO_DEPTH;
     }
+    if (s->riic_tx_len > sizeof(s->riic_tx_buf)) {
+        s->riic_tx_len = sizeof(s->riic_tx_buf);
+    }
+    if (s->riic_rx_len > sizeof(s->riic_rx_buf)) {
+        s->riic_rx_len = sizeof(s->riic_rx_buf);
+    }
+    if (s->riic_rx_pos > s->riic_rx_len) {
+        s->riic_rx_pos = s->riic_rx_len;
+    }
     if (s->riic_pending_irq_mask != 0 && s->riic_bh) {
         qemu_bh_schedule(s->riic_bh);
     }
@@ -1004,9 +1247,21 @@ static const VMStateDescription vmstate_f1l_periph = {
                              RH850_F1L_RIIC0_SIZE / 4),
         VMSTATE_BOOL(riic_awaiting_addr, RH850F1LPeriphState),
         VMSTATE_BOOL(riic_read_mode, RH850F1LPeriphState),
+        VMSTATE_BOOL(riic_rx_dummy, RH850F1LPeriphState),
         VMSTATE_UINT8(riic_pending_irq_mask, RH850F1LPeriphState),
+        VMSTATE_UINT8(riic_cur_addr, RH850F1LPeriphState),
+        VMSTATE_UINT8_ARRAY(riic_tx_buf, RH850F1LPeriphState, 16),
+        VMSTATE_UINT8(riic_tx_len, RH850F1LPeriphState),
+        VMSTATE_UINT8_ARRAY(riic_rx_buf, RH850F1LPeriphState, 32),
+        VMSTATE_UINT8(riic_rx_pos, RH850F1LPeriphState),
+        VMSTATE_UINT8(riic_rx_len, RH850F1LPeriphState),
+        VMSTATE_UINT16(tuner_freq, RH850F1LPeriphState),
+        VMSTATE_UINT8(tuner_band, RH850F1LPeriphState),
+        VMSTATE_UINT8(tuner_signal, RH850F1LPeriphState),
+        VMSTATE_UINT8_ARRAY(tuner_rds_ps, RH850F1LPeriphState, 8),
         VMSTATE_UINT32_ARRAY(adca_regs, RH850F1LPeriphState,
                              RH850_F1L_ADCA0_SIZE / 4),
+        VMSTATE_UINT16_ARRAY(adca_ch, RH850F1LPeriphState, 16),
         VMSTATE_UINT16_ARRAY(taud_regs, RH850F1LPeriphState,
                              RH850_F1L_TAUD0_SIZE / 2),
         VMSTATE_UINT16_ARRAY(taub_regs, RH850F1LPeriphState,
@@ -1036,6 +1291,7 @@ static const TypeInfo f1l_periph_types[] = {
         .name          = TYPE_RH850_F1L_PORT,
         .parent        = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(RH850F1LPortState),
+        .instance_finalize = f1l_port_finalize,
         .class_init    = f1l_port_class_init,
     },
     {
