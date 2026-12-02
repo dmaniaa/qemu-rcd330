@@ -46,10 +46,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(RH850F1LPeriphState, RH850_F1L_PERIPH)
 #define RH850_F1L_INTP_KL30_IRQ   35  /* P8_0   (KL30 battery OK, falling edge) */
 #define RH850_F1L_INTP9_IRQ       141
 #define RH850_F1L_RSCAN_RXF_IRQ   15
-#define RH850_F1L_RIIC0_EE_IRQ    68
-#define RH850_F1L_RIIC0_RI_IRQ    69
-#define RH850_F1L_RIIC0_TI_IRQ    70
-#define RH850_F1L_RIIC0_TE_IRQ    71
+#define RH850_F1L_RLIN30_RX_IRQ   27  /* INTUR0R (RLIN30 EOL UART RX) */
+#define RH850_F1L_RIIC0_TI_IRQ    68  /* INTRIIC0TI  (0x19f2e -> 0x195fa) */
+#define RH850_F1L_RIIC0_TE_IRQ    69  /* INTRIIC0TEI (0x19fb2 -> 0x19644) */
+#define RH850_F1L_RIIC0_RI_IRQ    70  /* INTRIIC0RI  (0x1a036 -> 0x197d4) */
+#define RH850_F1L_RIIC0_EE_IRQ    71  /* INTRIIC0EE  (0x1a0ba -> 0x196f0) */
+
+#define RH850_F1L_RLIN_RX_FIFO_CAP 256
+#define RH850_F1L_TUNER_PRESETS    8
+
+typedef struct RH850F1LTunerStation {
+    uint16_t freq;
+    uint8_t  band;
+    uint8_t  signal;
+    uint8_t  rds_ps[8];
+} RH850F1LTunerStation;
 
 typedef struct RH850F1LCanFrame {
     uint32_t id;
@@ -106,6 +117,7 @@ struct RH850F1LPeriphState {
     qemu_irq riic_ri_irq;
     qemu_irq riic_ti_irq;
     qemu_irq riic_te_irq;
+    qemu_irq rlin0_rx_irq;
 
     /* RSCAN0 */
     uint32_t rscan_regs[RH850_F1L_RSCAN0_SIZE / 4];
@@ -113,7 +125,7 @@ struct RH850F1LPeriphState {
     uint32_t rscan_fifo_head;
     uint32_t rscan_fifo_count;
 
-    /* RIIC0 + virtual SAF775x tuner responder */
+    /* RIIC0 + virtual SAF775x/TEF6638 tuner responder */
     uint32_t riic_regs[RH850_F1L_RIIC0_SIZE / 4];
     QEMUBH *riic_bh;
     bool riic_awaiting_addr;
@@ -121,17 +133,22 @@ struct RH850F1LPeriphState {
     bool riic_rx_dummy;
     uint8_t riic_pending_irq_mask; /* bit0=EE, bit1=RI, bit2=TI, bit3=TE */
     uint8_t riic_cur_addr;
-    uint8_t riic_tx_buf[16];
+    uint8_t riic_tx_buf[48];
     uint8_t riic_tx_len;
     uint8_t riic_rx_buf[32];
     uint8_t riic_rx_pos;
     uint8_t riic_rx_len;
-    uint16_t tuner_freq;
+    uint16_t tuner_freq;        /* last simulated/configured station freq */
     uint8_t tuner_band;
     uint8_t tuner_signal;
     uint8_t tuner_rds_ps[8];
+    uint16_t tuner_tuned_freq;  /* freq last tuned by RH850 via I2C */
+    uint8_t tuner_tuned_band;
+    uint8_t tuner_rds_seg;      /* rotating Group 0A PS segment 0..3 */
+    RH850F1LTunerStation tuner_stations[RH850_F1L_TUNER_PRESETS];
+    uint8_t tuner_station_count;
 
-    /* ADCA0, TAU, WDTA0 */
+    /* ADCA0, TAU, WDTA0, RLIN3 */
     uint32_t adca_regs[RH850_F1L_ADCA0_SIZE / 4];
     uint16_t adca_ch[16];
     uint16_t taud_regs[RH850_F1L_TAUD0_SIZE / 2];
@@ -139,6 +156,10 @@ struct RH850F1LPeriphState {
     uint32_t tauj_regs[RH850_F1L_TAUJ0_SIZE / 4];
     uint32_t wdta_regs[RH850_F1L_WDTA0_SIZE / 4];
     uint8_t rlin_regs[RH850_F1L_RLIN3_SIZE];
+    QEMUTimer *rlin0_rx_timer;
+    uint8_t rlin0_rx_fifo[RH850_F1L_RLIN_RX_FIFO_CAP];
+    uint16_t rlin0_rx_head;
+    uint16_t rlin0_rx_count;
 };
 
 void rh850_f1l_port_set_input(DeviceState *dev, int group, int bit, bool level);
@@ -148,5 +169,7 @@ bool rh850_f1l_rscan_inject_frame(DeviceState *dev, uint32_t can_id,
 void rh850_f1l_adca_set_channel(DeviceState *dev, uint8_t ch, uint16_t counts);
 void rh850_f1l_tuner_set(DeviceState *dev, uint16_t freq, uint8_t band,
                          uint8_t signal, const uint8_t rds_ps[8]);
+void rh850_f1l_rlin_inject_rx(DeviceState *dev, uint8_t ch,
+                              const uint8_t *data, size_t len);
 
 #endif /* HW_RH850_F1L_PERIPH_H */

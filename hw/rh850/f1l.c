@@ -400,6 +400,9 @@ static void rh850_f1l_init(MachineState *machine)
         sysbus_connect_irq(periph_sbd, 4,
                            qdev_get_gpio_in(DEVICE(&s->intc),
                                             RH850_F1L_RIIC0_TE_IRQ));
+        sysbus_connect_irq(periph_sbd, 5,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_RLIN30_RX_IRQ));
     }
 
     /* CSIH3 SPI Slave + DMAC + VipBridgeMsg socket bridge */

@@ -191,6 +191,16 @@ static void bridge_handle_tuner_set(RH850F1LCsihDmacState *s,
     rh850_f1l_tuner_set(s->periph, freq, payload[2], payload[3], payload + 4);
 }
 
+static void bridge_handle_uart_rx(RH850F1LCsihDmacState *s,
+                                  const uint8_t *payload, uint16_t len)
+{
+    if (!s->periph || len < 2) {
+        return;
+    }
+    rh850_f1l_rlin_inject_rx(s->periph, payload[0], payload + 1,
+                             (size_t)(len - 1));
+}
+
 static int bridge_chr_can_read(void *opaque)
 {
     RH850F1LCsihDmacState *s = opaque;
@@ -253,6 +263,9 @@ static void bridge_chr_read(void *opaque, const uint8_t *buf, int size)
                 break;
             case VIP_BRIDGE_TUNER_SET:
                 bridge_handle_tuner_set(s, payload, plen);
+                break;
+            case VIP_BRIDGE_UART_RX:
+                bridge_handle_uart_rx(s, payload, plen);
                 break;
             default:
                 break;

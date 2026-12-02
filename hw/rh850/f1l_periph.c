@@ -627,34 +627,104 @@ static void f1l_riic_schedule_irq(RH850F1LPeriphState *s, uint8_t mask)
     qemu_bh_schedule(s->riic_bh);
 }
 
+static const RH850F1LTunerStation f1l_default_stations[] = {
+    {  8750, 0, 0x55, { 'V', 'W', ' ', 'R', 'A', 'D', 'I', 'O' } },
+    {  9120, 0, 0x55, { 'B', 'A', 'Y', 'E', 'R', 'N', ' ', '3' } },
+    {  9580, 0, 0x55, { 'R', 'C', 'D', ' ', '3', '3', '0', ' ' } },
+    {  9850, 0, 0x55, { 'S', 'W', 'R', '3', ' ', ' ', ' ', ' ' } },
+    { 10140, 0, 0x55, { 'R', 'A', 'D', 'I', 'O', ' ', '1', ' ' } },
+    { 10460, 0, 0x55, { 'C', 'L', 'A', 'S', 'S', 'I', 'C', ' ' } },
+};
+
+static int f1l_tuner_find_station(const RH850F1LPeriphState *s,
+                                  uint16_t freq, uint8_t band)
+{
+    uint8_t i;
+
+    for (i = 0; i < s->tuner_station_count && i < RH850_F1L_TUNER_PRESETS; i++) {
+        if (s->tuner_stations[i].band == band &&
+            abs((int)s->tuner_stations[i].freq - (int)freq) <= 5) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 static void f1l_riic_prepare_saf775x_rx(RH850F1LPeriphState *s)
 {
     memset(s->riic_rx_buf, 0, sizeof(s->riic_rx_buf));
     s->riic_rx_pos = 0;
     s->riic_rx_len = 0;
 
-    /* Virtual NXP SAF775x (7-bit I2C addr 0x63) responder */
+    /* Virtual NXP TEF6638/SAF775x (7-bit I2C addr 0x63) responder:
+     * 1) DSP boot probe (0x3d14e + 0x3c362): writes [0xF2, 0x02, 0x54, 0x5A, 0x55, 0xA5],
+     *    then reads back 3 bytes from subaddress 0xF20254 expecting 0x5A55A5.
+     * 2) Tuner status + RDS (0x38c5e -> 0x383a2(&DAT_ram_fedeb4b0, 0x12)): direct
+     *    18-byte Master Read parsed by 0x37fd2 + 0x30830. */
     if (s->riic_cur_addr != 0x63) {
         return;
     }
 
-    if (s->riic_tx_len >= 2) {
-        uint8_t cmd0 = s->riic_tx_buf[0];
-        uint8_t cmd1 = s->riic_tx_buf[1];
-        if (cmd0 == 0x20 || cmd0 == 0x21) {
-            /* Tuner quality / signal status read: locked + signal level */
-            s->riic_rx_buf[0] = 0x00;
-            s->riic_rx_buf[1] = s->tuner_signal;
-            s->riic_rx_buf[2] = 0x00;
-            s->riic_rx_buf[3] = 0x00;
-            s->riic_rx_buf[4] = 0x00;
-            s->riic_rx_buf[5] = 0x00;
-            s->riic_rx_len = 6;
-        } else if (cmd0 == 0x22 && cmd1 == 0x00) {
-            /* RDS PS block read */
-            memcpy(s->riic_rx_buf, s->tuner_rds_ps, 8);
-            s->riic_rx_len = 8;
+    if (s->riic_tx_len == 3 &&
+        s->riic_tx_buf[0] == 0xf2 &&
+        s->riic_tx_buf[1] == 0x02 &&
+        s->riic_tx_buf[2] == 0x54) {
+        s->riic_rx_buf[0] = 0x5a;
+        s->riic_rx_buf[1] = 0x55;
+        s->riic_rx_buf[2] = 0xa5;
+        s->riic_rx_len = 3;
+        s->riic_tx_len = 0;
+        return;
+    }
+
+    {
+        uint16_t cur_freq = s->tuner_tuned_freq ? s->tuner_tuned_freq
+                                                : s->tuner_freq;
+        uint8_t cur_band = s->tuner_tuned_freq ? s->tuner_tuned_band
+                                               : s->tuner_band;
+        int idx = f1l_tuner_find_station(s, cur_freq, cur_band);
+
+        /* Status byte 0: (b & 0xE0) == 0xA0 -> tuned & stable (0x37fd2) */
+        s->riic_rx_buf[0] = 0xa0;
+        if (idx >= 0) {
+            const RH850F1LTunerStation *st = &s->tuner_stations[idx];
+            uint8_t seg = s->tuner_rds_seg & 3u;
+            uint16_t pi = (uint16_t)(0xd310u + (uint16_t)idx);
+
+            /* Strong clean lock: level>=0x40, low USN/WAM, FOF=0 (0x383ec/0x384c4) */
+            s->riic_rx_buf[1] = st->signal ? st->signal : 0x55;
+            s->riic_rx_buf[2] = 0x05; /* USN */
+            s->riic_rx_buf[3] = 0x05; /* WAM */
+            s->riic_rx_buf[4] = 0x00; /* FOF (< 9) */
+            s->riic_rx_buf[5] = 0x10; /* IF bandwidth */
+            s->riic_rx_buf[6] = 0x00; /* modulation */
+
+            if (cur_band == 0) {
+                /* 10-byte RDS block copied by 0x38d10 -> 0x30830 -> 0x30bb6 -> 0x30e18:
+                 * [7]=0x82 (RDS available + synced), [8..9]=PI, [10..11]=BlkB (Group 0A),
+                 * [12..13]=BlkC, [14..15]=BlkD (2 PS ASCII chars), [16]=0x00 (0 errors) */
+                s->riic_rx_buf[7]  = 0x82;
+                s->riic_rx_buf[8]  = (uint8_t)(pi >> 8);
+                s->riic_rx_buf[9]  = (uint8_t)(pi & 0xffu);
+                s->riic_rx_buf[10] = 0x00;
+                s->riic_rx_buf[11] = seg;
+                s->riic_rx_buf[12] = 0xe0;
+                s->riic_rx_buf[13] = 0x00;
+                s->riic_rx_buf[14] = st->rds_ps[seg * 2];
+                s->riic_rx_buf[15] = st->rds_ps[seg * 2 + 1];
+                s->riic_rx_buf[16] = 0x00;
+                s->tuner_rds_seg = (uint8_t)((s->tuner_rds_seg + 1u) & 3u);
+            }
+        } else {
+            /* Off-station noise floor so Auto-Seek skips empty frequencies */
+            s->riic_rx_buf[1] = 0x10;
+            s->riic_rx_buf[2] = 0x50;
+            s->riic_rx_buf[3] = 0x50;
+            s->riic_rx_buf[4] = 0x20;
         }
+        s->riic_rx_len = 22;
+        s->riic_tx_len = 0;
+        return;
     }
 }
 
@@ -662,13 +732,33 @@ void rh850_f1l_tuner_set(DeviceState *dev, uint16_t freq, uint8_t band,
                          uint8_t signal, const uint8_t rds_ps[8])
 {
     RH850F1LPeriphState *s = RH850_F1L_PERIPH(dev);
+    uint8_t norm_band = (band != 0) ? 1 : 0;
+    uint8_t norm_sig = (signal >= 0x40 && signal <= 0x7f) ? signal : 0x55;
+    int idx;
 
     s->tuner_freq = freq;
-    s->tuner_band = band;
-    s->tuner_signal = signal;
+    s->tuner_band = norm_band;
+    s->tuner_signal = norm_sig;
     if (rds_ps) {
         memcpy(s->tuner_rds_ps, rds_ps, 8);
     }
+
+    idx = f1l_tuner_find_station(s, freq, norm_band);
+    if (idx < 0) {
+        if (s->tuner_station_count < RH850_F1L_TUNER_PRESETS) {
+            idx = s->tuner_station_count++;
+        } else {
+            idx = RH850_F1L_TUNER_PRESETS - 1;
+        }
+    }
+    s->tuner_stations[idx].freq = freq;
+    s->tuner_stations[idx].band = norm_band;
+    s->tuner_stations[idx].signal = norm_sig;
+    if (rds_ps) {
+        memcpy(s->tuner_stations[idx].rds_ps, rds_ps, 8);
+    }
+    /* Reset RDS segment phase so RH850 sees clean double-pass Group 0A quickly */
+    s->tuner_rds_seg = 0;
 }
 
 static uint64_t f1l_riic_read(void *opaque, hwaddr addr, unsigned size)
@@ -743,12 +833,24 @@ static void f1l_riic_write(void *opaque, hwaddr addr, uint64_t val,
             s->riic_awaiting_addr = true;
             s->riic_read_mode = false;
             s->riic_rx_dummy = false;
-            if (v & RIIC_ICCR2_ST) {
-                /* Fresh START resets TX subaddress buffer; RS keeps it for Read */
-                s->riic_tx_len = 0;
-            }
+            /* Keep riic_tx_buf/len across STOP+START for write-then-read probes;
+             * a new Master-Write address in ICDRT resets riic_tx_len = 0. */
             f1l_riic_schedule_irq(s, 0x04); /* TI */
         } else if (v & RIIC_ICCR2_SP) {
+            /* Capture TEF6638/SAF775x tune command on STOP (0x3871e writes
+             * 33 bytes to addr 0x63: [0]=0x00, [1]=band|0x10, [2..3]=BE freq) */
+            if (s->riic_cur_addr == 0x63 && !s->riic_read_mode &&
+                s->riic_tx_len >= 4 && s->riic_tx_buf[0] == 0x00 &&
+                (s->riic_tx_buf[1] & 0x10u)) {
+                uint16_t pll = ((uint16_t)s->riic_tx_buf[2] << 8) |
+                               s->riic_tx_buf[3];
+                if (pll >= 500 && pll <= 12000) {
+                    s->tuner_tuned_freq = pll;
+                    s->tuner_tuned_band = (pll < 2000) ? 1 : 0;
+                    s->tuner_rds_seg = 0;
+                }
+                s->riic_tx_len = 0;
+            }
             s->riic_regs[RIIC_ICCR2 / 4] =
                 v & ~(RIIC_ICCR2_SP | RIIC_ICCR2_BBSY);
             s->riic_regs[RIIC_ICSR2 / 4] =
@@ -787,9 +889,9 @@ static void f1l_riic_write(void *opaque, hwaddr addr, uint64_t val,
         } else if (s->riic_tx_len < sizeof(s->riic_tx_buf)) {
             s->riic_tx_buf[s->riic_tx_len++] = (uint8_t)(v & 0xffu);
         }
-        /* Master Write byte -> immediate ACK + TDRE/TEND */
+        /* Master Write byte -> immediate ACK + TDRE/TEND -> TEI (ch 69 = 0x19644) */
         s->riic_regs[RIIC_ICSR2 / 4] |= RIIC_ICSR2_TDRE | RIIC_ICSR2_TEND;
-        f1l_riic_schedule_irq(s, 0x04 | 0x08); /* TI + TE */
+        f1l_riic_schedule_irq(s, 0x08); /* TE only (TI is for START -> 0x195fa) */
         break;
 
     default:
@@ -1049,7 +1151,57 @@ static const MemoryRegionOps f1l_wdta_ops = {
 /* =========================================================================
  * RLIN3 (0xFFCF0000, 0x400 bytes, channels at +0x40 stride)
  *   +0x0E LCUC -> +0x11 LMST bit 0 mirrors LCUC bit 0
+ *   +0x26 LURDR (16-bit RX data register read by 0x1a77a on INTUR0R ch 27)
  * ========================================================================= */
+
+static void f1l_rlin0_rx_timer_cb(void *opaque)
+{
+    RH850F1LPeriphState *s = opaque;
+
+    if (s->rlin0_rx_count == 0) {
+        return;
+    }
+    uint8_t b = s->rlin0_rx_fifo[s->rlin0_rx_head];
+    s->rlin0_rx_head = (uint16_t)((s->rlin0_rx_head + 1u) %
+                                  RH850_F1L_RLIN_RX_FIFO_CAP);
+    s->rlin0_rx_count--;
+
+    /* LURDR @ ch0 + 0x26 (little-endian 16-bit) */
+    s->rlin_regs[0x26] = b;
+    s->rlin_regs[0x27] = 0x00;
+    qemu_irq_pulse(s->rlin0_rx_irq);
+
+    if (s->rlin0_rx_count > 0 && s->rlin0_rx_timer) {
+        /* 2 ms per byte gives RH850 task 10 plenty of time to finish 0x25e6a */
+        timer_mod(s->rlin0_rx_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2);
+    }
+}
+
+void rh850_f1l_rlin_inject_rx(DeviceState *dev, uint8_t ch,
+                              const uint8_t *data, size_t len)
+{
+    RH850F1LPeriphState *s = RH850_F1L_PERIPH(dev);
+    size_t i;
+
+    if (ch != 0 || !data || len == 0) {
+        return;
+    }
+    bool was_empty = (s->rlin0_rx_count == 0);
+    for (i = 0; i < len; i++) {
+        if (s->rlin0_rx_count >= RH850_F1L_RLIN_RX_FIFO_CAP) {
+            break;
+        }
+        uint16_t tail = (uint16_t)((s->rlin0_rx_head + s->rlin0_rx_count) %
+                                   RH850_F1L_RLIN_RX_FIFO_CAP);
+        s->rlin0_rx_fifo[tail] = data[i];
+        s->rlin0_rx_count++;
+    }
+    if (was_empty && s->rlin0_rx_count > 0 && s->rlin0_rx_timer) {
+        timer_mod(s->rlin0_rx_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1);
+    }
+}
 
 static uint64_t f1l_rlin_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -1129,10 +1281,17 @@ static void f1l_periph_reset_hold(Object *obj, ResetType type)
     s->riic_rx_len = 0;
     s->tuner_freq = 9580;
     s->tuner_band = 0;
-    s->tuner_signal = 0x80;
+    s->tuner_signal = 0x55;
     memcpy(s->tuner_rds_ps, "RCD 330 ", 8);
+    s->tuner_tuned_freq = 0;
+    s->tuner_tuned_band = 0;
+    s->tuner_rds_seg = 0;
+    memset(s->tuner_stations, 0, sizeof(s->tuner_stations));
+    s->tuner_station_count = ARRAY_SIZE(f1l_default_stations);
+    memcpy(s->tuner_stations, f1l_default_stations,
+           sizeof(f1l_default_stations));
 
-    /* ADCA0, TAU, WDTA0 */
+    /* ADCA0, TAU, WDTA0, RLIN3 */
     memset(s->adca_regs, 0, sizeof(s->adca_regs));
     /* Ch 0: nominal 12.6V battery reading ((0x08DA * 0x58F2) >> 12 = 12600 mV) */
     s->adca_ch[0] = 0x08dau;
@@ -1150,6 +1309,12 @@ static void f1l_periph_reset_hold(Object *obj, ResetType type)
     memset(s->tauj_regs, 0, sizeof(s->tauj_regs));
     memset(s->wdta_regs, 0, sizeof(s->wdta_regs));
     memset(s->rlin_regs, 0, sizeof(s->rlin_regs));
+    if (s->rlin0_rx_timer) {
+        timer_del(s->rlin0_rx_timer);
+    }
+    memset(s->rlin0_rx_fifo, 0, sizeof(s->rlin0_rx_fifo));
+    s->rlin0_rx_head = 0;
+    s->rlin0_rx_count = 0;
 }
 
 static void f1l_periph_realize(DeviceState *dev, Error **errp)
@@ -1158,6 +1323,8 @@ static void f1l_periph_realize(DeviceState *dev, Error **errp)
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
     s->riic_bh = qemu_bh_new(f1l_riic_bh, s);
+    s->rlin0_rx_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                     f1l_rlin0_rx_timer_cb, s);
 
     memory_region_init_io(&s->rscan_mmio, OBJECT(s), &f1l_rscan_ops, s,
                           "rh850-f1l.rscan0", RH850_F1L_RSCAN0_SIZE);
@@ -1192,6 +1359,21 @@ static void f1l_periph_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->riic_ri_irq);   /* 2 -> ch 69 */
     sysbus_init_irq(sbd, &s->riic_ti_irq);   /* 3 -> ch 70 */
     sysbus_init_irq(sbd, &s->riic_te_irq);   /* 4 -> ch 71 */
+    sysbus_init_irq(sbd, &s->rlin0_rx_irq);  /* 5 -> ch 27 */
+}
+
+static void f1l_periph_finalize(Object *obj)
+{
+    RH850F1LPeriphState *s = RH850_F1L_PERIPH(obj);
+
+    if (s->riic_bh) {
+        qemu_bh_delete(s->riic_bh);
+        s->riic_bh = NULL;
+    }
+    if (s->rlin0_rx_timer) {
+        timer_free(s->rlin0_rx_timer);
+        s->rlin0_rx_timer = NULL;
+    }
 }
 
 static int f1l_periph_post_load(void *opaque, int version_id)
@@ -1250,7 +1432,7 @@ static const VMStateDescription vmstate_f1l_periph = {
         VMSTATE_BOOL(riic_rx_dummy, RH850F1LPeriphState),
         VMSTATE_UINT8(riic_pending_irq_mask, RH850F1LPeriphState),
         VMSTATE_UINT8(riic_cur_addr, RH850F1LPeriphState),
-        VMSTATE_UINT8_ARRAY(riic_tx_buf, RH850F1LPeriphState, 16),
+        VMSTATE_UINT8_ARRAY(riic_tx_buf, RH850F1LPeriphState, 48),
         VMSTATE_UINT8(riic_tx_len, RH850F1LPeriphState),
         VMSTATE_UINT8_ARRAY(riic_rx_buf, RH850F1LPeriphState, 32),
         VMSTATE_UINT8(riic_rx_pos, RH850F1LPeriphState),
@@ -1259,6 +1441,9 @@ static const VMStateDescription vmstate_f1l_periph = {
         VMSTATE_UINT8(tuner_band, RH850F1LPeriphState),
         VMSTATE_UINT8(tuner_signal, RH850F1LPeriphState),
         VMSTATE_UINT8_ARRAY(tuner_rds_ps, RH850F1LPeriphState, 8),
+        VMSTATE_UINT16(tuner_tuned_freq, RH850F1LPeriphState),
+        VMSTATE_UINT8(tuner_tuned_band, RH850F1LPeriphState),
+        VMSTATE_UINT8(tuner_rds_seg, RH850F1LPeriphState),
         VMSTATE_UINT32_ARRAY(adca_regs, RH850F1LPeriphState,
                              RH850_F1L_ADCA0_SIZE / 4),
         VMSTATE_UINT16_ARRAY(adca_ch, RH850F1LPeriphState, 16),
@@ -1298,6 +1483,7 @@ static const TypeInfo f1l_periph_types[] = {
         .name          = TYPE_RH850_F1L_PERIPH,
         .parent        = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(RH850F1LPeriphState),
+        .instance_finalize = f1l_periph_finalize,
         .class_init    = f1l_periph_class_init,
     },
 };

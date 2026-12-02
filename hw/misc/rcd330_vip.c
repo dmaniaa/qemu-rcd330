@@ -211,6 +211,11 @@ struct Rcd330VipState {
     QEMUTimer *bridge_swc_timer;
     uint8_t bridge_swc_cnt;
     uint8_t bridge_boot_phase;
+    bool bridge_rx_saw_sc_state;
+    bool bridge_rx_saw_mute_in;
+    bool bridge_ops_active;
+    uint8_t bridge_ops_ack_pending;
+    uint8_t bridge_ops_dist[4];
     uint8_t can_time_year;  /* years since 2000 (0..127) */
     uint8_t can_time_month; /* 1..12 */
     uint8_t can_time_day;   /* 1..31 */
@@ -1800,6 +1805,47 @@ static void vip_bridge_send_vol_step(Rcd330VipState *s, int8_t steps)
     vip_bridge_send_raw(s, VIP_BRIDGE_VOL_STEP, 0, &pkt, 1);
 }
 
+static void vip_bridge_send_uart_rx(Rcd330VipState *s, uint8_t ch,
+                                    const uint8_t *data, uint16_t len)
+{
+    uint8_t pkt[1 + 64];
+
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+        !data || len == 0 || len > 64) {
+        return;
+    }
+    pkt[0] = ch;
+    memcpy(pkt + 1, data, len);
+    vip_bridge_send_raw(s, VIP_BRIDGE_UART_RX, 0, pkt, (uint16_t)(1 + len));
+}
+
+static void vip_bridge_send_eol(Rcd330VipState *s, uint8_t group, uint8_t sub,
+                                const uint8_t *data, uint8_t len)
+{
+    /* RH850 RLIN30 EOL UART frame (vipImage.bin 0x26110 + 0x25dee + 0x25e1c):
+     *   [0xFF, len, group, sub, data[0..len-1], sum8(bytes 0..3+len)]
+     * Runs 0x25e6a -> 0x26404 natively (updates RAM + DataFlash + IPCL broadcast). */
+    uint8_t frame[4 + 32 + 1];
+    uint8_t sum = 0;
+    size_t i;
+
+    if (len > 32) {
+        return;
+    }
+    frame[0] = 0xff;
+    frame[1] = len;
+    frame[2] = group;
+    frame[3] = sub;
+    if (len > 0 && data) {
+        memcpy(frame + 4, data, len);
+    }
+    for (i = 0; i < (size_t)(4 + len); i++) {
+        sum = (uint8_t)(sum + frame[i]);
+    }
+    frame[4 + len] = sum;
+    vip_bridge_send_uart_rx(s, 0, frame, (uint16_t)(5 + len));
+}
+
 static void vip_bridge_send_tuner_set(Rcd330VipState *s)
 {
     /* Payload: LE u16 freq, u8 band, u8 signal_lvl, char rds_ps[8] */
@@ -1810,8 +1856,8 @@ static void vip_bridge_send_tuner_set(Rcd330VipState *s)
     }
     memset(pkt, ' ', sizeof(pkt));
     stw_le_p(pkt, s->fm_freq);
-    pkt[2] = s->tuner_band;
-    pkt[3] = 0x80; /* strong locked signal */
+    pkt[2] = (s->fm_freq < 2000) ? 1 : 0;
+    pkt[3] = 0x55; /* strong locked TEF6638/SAF775x signal (>= 0x40) */
     size_t ps_len = strnlen(s->rds_ps, 8);
     if (ps_len > 0) {
         memcpy(pkt + 4, s->rds_ps, ps_len);
@@ -1965,16 +2011,108 @@ static void vip_bridge_swc_timer_cb(void *opaque)
     }
 }
 
+static void vip_bridge_send_can_bem(Rcd330VipState *s)
+{
+    /* PQ35 BEM 0x571 (dlc=6 -> 0xfee0110c..1111):
+     *   0x2e5fa: b3 bit 6 (0x40) = BEM Stage 2 critical shutdown (<= 10.5V)
+     *   0x2e5ea: b5 bit 1 (0x02) = BEM Stage 1 low-battery warning (<= 11.5V) */
+    uint8_t bem[6] = {
+        0x00, 0x00, 0x00,
+        (uint8_t)(s->batt_dv <= 105 ? 0x40u : 0x00u),
+        0x00,
+        (uint8_t)(s->batt_dv <= 115 ? 0x02u : 0x00u),
+    };
+    vip_bridge_send_can_rx(s, 0x571, bem, sizeof(bem));
+}
+
+static void vip_bridge_send_can_gw_list(Rcd330VipState *s)
+{
+    /* PQ35 Gateway installation list 0x655 (dlc=8 -> 0xfee01190..1197):
+     *   0x2e8c0: b2 bit 4 (0x10) = PDC/OPS controller installed -> enables BAP LSG 0x0A! */
+    uint8_t gw[8] = {
+        0x00, 0x00,
+        (uint8_t)(vip_is_ops_enabled(s) ? 0x10u : 0x00u),
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    vip_bridge_send_can_rx(s, 0x655, gw, sizeof(gw));
+}
+
+static void vip_bridge_send_can_ops_config(Rcd330VipState *s)
+{
+    /* Step 1 of PQ35 BAP PDC (LSG 0x0A, DataSpec 4) handshake on CAN 0x6da:
+     * Send BAP_Config (03 01 0a 00 04 01, exact entry at 0x5cfc2) alone first so
+     * 0x532e8 switches LSG 0x0A to DataSpec 4, transitions BAP state to RUNNING (3),
+     * and resets segmentation/cache buffers BEFORE FunctionList arrives. */
+    uint8_t cfg[8] = { 0x42, 0x82, 0x03, 0x01, 0x0a, 0x00, 0x04, 0x01 };
+    vip_bridge_send_can_gw_list(s);
+    vip_bridge_send_can_rx(s, 0x6da, cfg, sizeof(cfg));
+}
+
+static void vip_bridge_send_can_ops_handshake(Rcd330VipState *s)
+{
+    /* Step 2 of PQ35 BAP PDC handshake on CAN 0x6da (after BAP_Config settled):
+     *   FctId 0x02 BAP_Config (repeated so DataSpec 4's own cache slot 0xfede88cc
+     *              marks valid — the first BAP_Config populated DataSpec 3's slot!)
+     *   FctId 0x03 FunctionList (8B segmented): 78 03 3c 00 00 00 00 00
+     *              (FctIds 0x01..0x04, 0x0e, 0x0f, 0x12..0x15 — all on CAN 0x6da!
+     *               Passes 0x52b12 and sets +0x1d|=0x80 via 0x4de3c.)
+     *   FctId 0x04 HeartbeatStatus: 0x00 (cached, disables HB timeout watchdog at 0x49f8a)
+     *   FctId 0x0E FSG_Setup (6B): [front, rear, left, right, 0, 0]
+     *   FctId 0x0F FSG_OperationState (1B): 0x00 (normal operation)
+     * Note: 6 frames total — stays strictly under BAP's 8-frame RX queue limit (0x47a46). */
+    uint8_t cfg[8]   = { 0x42, 0x82, 0x03, 0x01, 0x0a, 0x00, 0x04, 0x01 };
+    uint8_t fl1[8]   = { 0x80, 0x08, 0x42, 0x83, 0x78, 0x03, 0x3c, 0x00 };
+    uint8_t fl2[8]   = { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    uint8_t hb[8]    = { 0x42, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    uint8_t setup[8] = {
+        0x42, 0x8e,
+        (uint8_t)MIN((int)s->ops_sensors[0], 4),
+        (uint8_t)MIN((int)s->ops_sensors[1], 4),
+        (uint8_t)MIN((int)s->ops_sensors[3], 4),
+        (uint8_t)MIN((int)s->ops_sensors[2], 4),
+        0x00, 0x00,
+    };
+    uint8_t op[8]    = { 0x42, 0x8f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+    vip_bridge_send_can_gw_list(s);
+    vip_bridge_send_can_rx(s, 0x6da, cfg, sizeof(cfg));
+    vip_bridge_send_can_rx(s, 0x6da, fl1, sizeof(fl1));
+    vip_bridge_send_can_rx(s, 0x6da, fl2, sizeof(fl2));
+    vip_bridge_send_can_rx(s, 0x6da, hb, sizeof(hb));
+    vip_bridge_send_can_rx(s, 0x6da, setup, sizeof(setup));
+    vip_bridge_send_can_rx(s, 0x6da, op, sizeof(op));
+}
+
 static void vip_bridge_send_can_ops(Rcd330VipState *s, uint8_t a, uint8_t b,
                                     uint8_t c, uint8_t d)
 {
-    /* PQ35 BAP PDC (LSG 0x0A) on CAN 0x6da:
-     * Short Status (opcode 4): b0=(4<<4)|(0x0A>>2)=0x42, b1=((0x0A&3)<<6)|fct */
+    /* PQ35 BAP PDC (LSG 0x0A, DataSpec 4) on CAN 0x6da (vipImage.bin 0x54c68 / 0x2f6d6):
+     *   FctId 0x14 (2B): OPS active state [active (0|1), 0]
+     *   FctId 0x12 (6B): Front 4 sectors -> IPCL(0x0c, 0x02, [0x01, a, b, c, d])
+     *   FctId 0x13 (6B): Rear  4 sectors -> IPCL(0x0c, 0x02, [0x03, a, b, c, d])
+     *   FctId 0x15 (2B): Popup control (0x516aa): [0x21, 0x01]=OPS on, [0x00, 0x00]=off
+     * Keeps burst to 4 frames (<< 8-frame BAP RX queue cap at 0x47a46). */
     bool active = !(a >= 250 && b >= 250 && c >= 250 && d >= 250);
-    uint8_t st[8] = { 0x42, (uint8_t)(0x80u | 0x10u), active ? 1 : 0, 0, 0, 0, 0, 0 };
-    uint8_t dist[8] = { 0x42, (uint8_t)(0x80u | 0x11u), a, b, c, d, 0, 0 };
+    s->bridge_ops_active = active;
+    s->bridge_ops_dist[0] = a;
+    s->bridge_ops_dist[1] = b;
+    s->bridge_ops_dist[2] = c;
+    s->bridge_ops_dist[3] = d;
+
+    uint8_t st[8]    = { 0x42, 0x94, active ? 1 : 0, 0x00, 0, 0, 0, 0 };
+    uint8_t front[8] = { 0x42, 0x92, a, b, c, d, 0, 0 };
+    uint8_t rear[8]  = { 0x42, 0x93, a, b, c, d, 0, 0 };
+    uint8_t pop[8]   = { 0x42, 0x95, active ? 0x21u : 0x00u, active ? 0x01u : 0x00u, 0, 0, 0, 0 };
     vip_bridge_send_can_rx(s, 0x6da, st, sizeof(st));
-    vip_bridge_send_can_rx(s, 0x6da, dist, sizeof(dist));
+    vip_bridge_send_can_rx(s, 0x6da, front, sizeof(front));
+    vip_bridge_send_can_rx(s, 0x6da, rear, sizeof(rear));
+    vip_bridge_send_can_rx(s, 0x6da, pop, sizeof(pop));
+    /* Schedule BAP FctId 0x15 Status confirmation ([0x11, 0x01] / [0x00, 0x00])
+     * across the next 3 ticks so once RH850 receives HMI's OnSetBAPOPSPopUp
+     * (entering st=0x04/0x06), it immediately emits CarIfPopupCmd_Acknowledge! */
+    if (s->bridge_boot_phase >= 7) {
+        s->bridge_ops_ack_pending = 3;
+    }
 }
 
 static void vip_bridge_send_can_climate(Rcd330VipState *s, uint8_t fl, uint8_t fr,
@@ -2004,6 +2142,9 @@ static void vip_bridge_send_can_mfa(Rcd330VipState *s, uint16_t spd, uint16_t co
     vip_bridge_send_can_rx(s, 0x6d8, mfa2, sizeof(mfa2));
 }
 
+static void vip_bridge_push_coding(Rcd330VipState *s, bool live);
+static void vip_bridge_push_engmode(Rcd330VipState *s);
+
 static void vip_bridge_can_timer_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
@@ -2011,7 +2152,9 @@ static void vip_bridge_can_timer_cb(void *opaque)
     if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
         return;
     }
-    /* Periodic PQ35 ZAS 0x575 keepalive keeps RH850 0x2e390 (CL_15) active.
+    /* Periodic PQ35 CAN keepalive keeps RH850 0x2e390 (CL_15), exterior temp
+     * (0x527), doors/rev (0x470), dimming (0x635), BEM (0x571), and GW PDC bit
+     * (0x655) alive without hitting RH850's ~2s CAN RX timeout (0x2a508).
      * On cold boot (retained RAM 0xFEE00144 == 0), stock RH850 enters
      * PWR_STATE_OFF_USER (7) on CL_15 until a short P0_6 power button press
      * transitions it to PWR_STATE_RUN (3). Issue one 120 ms press if !pwr_off. */
@@ -2037,8 +2180,81 @@ static void vip_bridge_can_timer_cb(void *opaque)
             vip_bridge_send_gpio_in(s, 0, 6, true);
         }
         s->bridge_boot_phase = 3;
-    } else {
+    } else if (s->bridge_boot_phase == 3) {
+        /* Once RH850 enters PWR_STATE_RUN, sync initial coding via RLIN30 EOL */
         vip_bridge_send_can_ign(s);
+        vip_bridge_send_can_gw_list(s);
+        vip_bridge_push_coding(s, false);
+        s->bridge_boot_phase = 4;
+    } else if (s->bridge_boot_phase == 4) {
+        /* Stagger initial engmode EOL frame and BAP_Config (step 1) */
+        vip_bridge_send_can_ign(s);
+        vip_bridge_send_can_gw_list(s);
+        if (s->eng_mode) {
+            vip_bridge_push_engmode(s);
+        }
+        if (vip_is_ops_enabled(s)) {
+            vip_bridge_send_can_ops_config(s);
+        }
+        s->bridge_boot_phase = 5;
+    } else if (s->bridge_boot_phase == 5) {
+        /* Step 2 of BAP PDC handshake (FunctionList + Heartbeat + Setup + OpState)
+         * sent 500 ms after BAP_Config so 0x532e8 has already switched to DataSpec 4
+         * and reset segmentation/cache buffers. */
+        vip_bridge_send_can_ign(s);
+        vip_bridge_send_can_gw_list(s);
+        if (vip_is_ops_enabled(s)) {
+            vip_bridge_send_can_ops_handshake(s);
+        }
+        s->bridge_boot_phase = 6;
+    } else if (s->bridge_boot_phase == 6) {
+        /* Step 3: populate remaining cached FctIds (0x12..0x15) 500 ms after
+         * FunctionList so 0x52eb6 marks CacheValid = 1 and 0x4dec6 sets +0x1b = 1! */
+        vip_bridge_send_can_ign(s);
+        vip_bridge_send_can_gw_list(s);
+        if (vip_is_ops_enabled(s) && !s->bridge_ops_active) {
+            vip_bridge_send_can_ops(s, 255, 255, 255, 255);
+        }
+        s->bridge_boot_phase = 7;
+    } else {
+        /* Steady-state 500 ms CAN refresh (0x65d TIME stays on-change-only) */
+        if (s->bridge_boot_phase == 7 && s->startup_synced) {
+            /* Delay boot coding EOL push by 1 tick after HMI startup so RH850
+             * 0x14ee8 (PWR_RUN_FLAG bit 1) is guaranteed set! */
+            s->bridge_boot_phase = 8;
+        } else if (s->bridge_boot_phase == 8) {
+            vip_bridge_push_coding(s, false);
+            s->bridge_boot_phase = 9;
+        } else if (s->bridge_boot_phase == 9) {
+            if (s->eng_mode) {
+                vip_bridge_push_engmode(s);
+            }
+            s->bridge_boot_phase = 10;
+        }
+        if (s->bridge_ops_ack_pending > 0) {
+            /* Confirm BAP FctId 0x15 Status (0x42, 0x95) before periodic CAN burst:
+             *   active:   [0x11, 0x01] (ACTIVE|ON, OPS) -> RH850 st=0x04 -> 0x5107c
+             *             emits CarIfPopupCmd_Acknowledge 1 -> ShowPage 26 (vcar_ops)!
+             *   inactive: [0x00, 0x00] (OFF) -> CarIfPopupCmd_Acknowledge 0 -> close! */
+            uint8_t ack[8] = {
+                0x42, 0x95,
+                s->bridge_ops_active ? 0x11u : 0x00u,
+                s->bridge_ops_active ? 0x01u : 0x00u,
+                0, 0, 0, 0,
+            };
+            s->bridge_ops_ack_pending--;
+            vip_bridge_send_can_rx(s, 0x6da, ack, sizeof(ack));
+        }
+        vip_bridge_send_can_ign(s);
+        vip_bridge_send_can_kombi(s);
+        vip_bridge_send_can_bsg(s);
+        vip_bridge_send_can_dim(s);
+        vip_bridge_send_can_rpm(s);
+        vip_bridge_send_can_handbrake(s);
+        vip_bridge_send_can_bem(s);
+        vip_bridge_send_can_gw_list(s);
+        vip_bridge_send_can_lang(s);
+        vip_bridge_send_can_units(s);
     }
 
     timer_mod(s->bridge_can_timer,
@@ -2178,31 +2394,23 @@ static void vip_bridge_send_ipcl(Rcd330VipState *s, uint8_t grp, uint8_t sub,
 
 static void vip_bridge_push_coding(Rcd330VipState *s, bool live)
 {
-    /* Native RH850 IPCL(0x0E, 0x01) DataFlash write to block 0x00B7 (7B PQ coding)
-     * plus case 8 (RVC + vehicle update) and broadcast triggers */
+    /* Native RH850 RLIN30 EOL UART [0x03, 0x0F, coding[0..6]] (0x26404 -> 0x25a68):
+     * validates PQ coding, updates RAM 0xFEE00410, writes DataFlash 0xB7, AND
+     * broadcasts IPCL(0x07, 0x01, actionId=5) to opt/diag & opt/hmi! */
     if (!s->bridge_enabled || s->coding_len < 7) {
         return;
     }
-    uint8_t df_wr[6 + 7] = {
-        0x05, 0x03, 0x00, 0xb7, 0x00, 0x07,
-        s->coding[0], s->coding[1], s->coding[2], s->coding[3],
-        s->coding[4], s->coding[5], s->coding[6],
-    };
-    vip_bridge_send_ipcl(s, 0x0e, 0x01, df_wr, sizeof(df_wr));
+    vip_bridge_send_eol(s, 0x03, 0x0f, s->coding, 7);
+    vip_bridge_send_can_gw_list(s);
 
+    /* Also update RVC/vehicle mirror via IPCL 0x0E:0x01 case 8 */
     uint8_t c8[3] = {
         0x08,
         (uint8_t)((s->coding[3] & 0x40u) ? 1 : 0),
         (uint8_t)(s->coding[6] & 0x3fu),
     };
     vip_bridge_send_ipcl(s, 0x0e, 0x01, c8, sizeof(c8));
-
-    if (live) {
-        uint8_t vrm_req[1] = { 0x01 };
-        uint8_t spk_req[4] = { 0x03, 0x06, 0x00, 0x01 };
-        vip_bridge_send_ipcl(s, 0x0e, 0x01, vrm_req, sizeof(vrm_req));
-        vip_bridge_send_ipcl(s, 0x07, 0x00, spk_req, sizeof(spk_req));
-    }
+    (void)live;
 }
 
 static void vip_bridge_push_vrm(Rcd330VipState *s)
@@ -2210,6 +2418,9 @@ static void vip_bridge_push_vrm(Rcd330VipState *s)
     if (!s->bridge_enabled) {
         return;
     }
+    /* EOL [0x03, 0x03, part_num[11]] updates DataFlash 0xB1 + live RAM 0x13cd6 */
+    vip_bridge_send_eol(s, 0x03, 0x03, (const uint8_t *)s->part_num, 11);
+
     uint8_t set_veh[3] = { 0x07, 0x00, s->vehicle };
     uint8_t set_pn[2 + 11] = { 0x07, 0x01 };
     uint8_t df_b3[6 + 11] = { 0x05, 0x03, 0x00, 0xb3, 0x00, 0x0b };
@@ -2225,14 +2436,11 @@ static void vip_bridge_push_engmode(Rcd330VipState *s)
     if (!s->bridge_enabled) {
         return;
     }
-    /* DataFlash block 0x00CF (0x3C bytes = Adaptation mirror 0xFEE00014..) */
-    uint8_t df_cf[6 + 0x3c] = { 0x05, 0x03, 0x00, 0xcf, 0x00, 0x3c };
-    df_cf[6 + 0] = s->eng_mode ? 1 : 0;
-    df_cf[6 + 3] = s->threshold_high;
-    df_cf[6 + 4] = s->ml_country_code;
-    vip_bridge_send_ipcl(s, 0x0e, 0x01, df_cf, sizeof(df_cf));
-    uint8_t req[4] = { 0x03, 0x06, 0x00, 0x07 };
-    vip_bridge_send_ipcl(s, 0x07, 0x00, req, sizeof(req));
+    /* Native RH850 RLIN30 EOL UART [0x03, 0x5B, eng_mode] (0x26404 -> 0x2593a):
+     * updates live RAM 0xFEE00014, writes DataFlash 0xCF, AND calls 0x232ec
+     * to broadcast IPCL(0x07, 0x01, [4, 6, 0, 7, eng_mode]) to opt/diag & opt/hmi! */
+    uint8_t em = s->eng_mode ? 1 : 0;
+    vip_bridge_send_eol(s, 0x03, 0x5b, &em, 1);
 }
 
 static void vip_bridge_handle_spi_resp(Rcd330VipState *s,
@@ -2264,6 +2472,27 @@ static void vip_bridge_handle_spi_resp(Rcd330VipState *s,
         if (plen >= 6) {
             uint16_t vlen = ((uint16_t)(payload[0] & 0x0fu) << 8) | payload[1];
             if (vlen >= 6 && vlen <= plen && vlen <= IPCL_MAX_FRAME) {
+                /* Scan sub-messages inside the IPCL frame [off..vlen-2) to track
+                 * whether the guest VIP image natively emits SafeCode or MuteIn. */
+                uint16_t off = 2;
+                while (off + 4 <= vlen - 2) {
+                    uint16_t mlen = ((uint16_t)payload[off] << 8) |
+                                    payload[off + 1];
+                    if (mlen < 4 || off + mlen > vlen - 2) {
+                        break;
+                    }
+                    if (mlen >= 5) {
+                        uint8_t grp = payload[off + 2];
+                        uint8_t sub = payload[off + 3];
+                        uint8_t cmd = payload[off + 4];
+                        if (grp == 0x06 && sub == 0x0c && cmd == 0x01) {
+                            s->bridge_rx_saw_sc_state = true;
+                        } else if (grp == 0x08 && sub == 0x02 && cmd == 0x90) {
+                            s->bridge_rx_saw_mute_in = true;
+                        }
+                    }
+                    off += mlen;
+                }
                 vip_bridge_enqueue_rx_frame(s, payload, vlen);
             }
         }
@@ -2384,11 +2613,72 @@ static void vip_bridge_event(void *opaque, QEMUChrEvent event)
         s->bridge_tx_inflight = false;
         s->bridge_srq_low = false;
         s->bridge_boot_phase = 0;
+        s->bridge_rx_saw_sc_state = false;
+        s->bridge_rx_saw_mute_in = false;
+        s->bridge_ops_active = false;
+        s->bridge_ops_ack_pending = 0;
         if (event == CHR_EVENT_OPENED && s->bridge_can_timer) {
             /* Start periodic PQ35 CAN keepalive after 200ms */
             timer_mod(s->bridge_can_timer,
                       qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 200);
         }
+    }
+}
+
+static void vip_bridge_snoop_host_tx(Rcd330VipState *s,
+                                     const uint8_t *body, uint16_t body_len)
+{
+    /* Scan sub-messages in an ARM->VIP IPCL frame body [0..body_len).
+     * Stock PQ 5624_vw vipImage.bin omits MQB/ROW SafeCode (IPCL 0x06:0x0c [0x01])
+     * and eCall MuteIn (0x08:0x02 [0x90]; 0x11aa6 case 0x19 is a no-op).
+     * Synthesize them only when the running RH850 image hasn't emitted them
+     * natively, and sync initial coding once HMI starts up (RH850 in RUN). */
+    uint16_t off = 0;
+
+    while (off + 4 <= body_len) {
+        uint16_t mlen = ((uint16_t)body[off] << 8) | body[off + 1];
+        if (mlen < 4 || off + mlen > body_len) {
+            break;
+        }
+        if (mlen >= 5) {
+            uint8_t grp = body[off + 2];
+            uint8_t sub = body[off + 3];
+            uint8_t cmd = body[off + 4];
+            if ((grp == 0x01 && sub == 0x01 && cmd == 0x01) ||
+                (grp == 0x06 && sub == 0x0d && cmd == 0x01) ||
+                (grp == 0x0c && sub == 0x01 && cmd == 0x57)) {
+                if (!s->bridge_rx_saw_sc_state) {
+                    uint8_t sc[2] = { 0x01, s->safe_code_locked };
+                    uint8_t dm[2] = { 0x02, s->delivery_mode };
+                    vip_enqueue_ipcl(s, 0x06, 0x0c, sc, sizeof(sc));
+                    vip_enqueue_ipcl(s, 0x06, 0x0c, dm, sizeof(dm));
+                }
+                if (grp == 0x0c && !s->startup_synced) {
+                    s->startup_synced = true;
+                    vip_bridge_push_coding(s, false);
+                }
+            } else if (grp == 0x01 && sub == 0x03 && cmd == 0x04) {
+                /* pwr_agent START_COMPLETE triggers RH850 0x14ee8 (PWR_RUN_FLAG bit 1);
+                 * re-sync initial coding 500 ms later so 0x25a68 accepts it! */
+                if (s->bridge_boot_phase >= 7) {
+                    s->bridge_boot_phase = 8;
+                }
+            } else if (grp == 0x0c && cmd == 0x49) {
+                /* VBAPProxy::OnSetBAPOPSPopUp (0xb6b70): HMI acknowledged
+                 * CarIfPopupCmd_Request; confirm BAP FctId 0x15 Status across
+                 * next ticks so RH850 st=0x04/0x06 emits CarIfPopupCmd_Acknowledge. */
+                s->bridge_ops_ack_pending = 3;
+                if (s->bridge_can_timer && s->bridge_boot_phase >= 10) {
+                    timer_mod(s->bridge_can_timer,
+                              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 250);
+                }
+            } else if (grp == 0x08 && sub == 0x03 && cmd == 0x19 &&
+                       !s->bridge_rx_saw_mute_in) {
+                uint8_t mp[2] = { 0x90, s->ecall_mute_pin };
+                vip_enqueue_ipcl(s, 0x08, 0x02, mp, sizeof(mp));
+            }
+        }
+        off += mlen;
     }
 }
 
@@ -2452,6 +2742,10 @@ static uint32_t vip_ssi_transfer(SSIPeripheral *dev, uint32_t tx)
                     wire[1] = s->hdr_rx[1];
                     memcpy(wire + 2, s->host_rx_buf, flen - 2);
                     vip_bridge_enqueue_tx(s, wire, flen);
+                    if (host_rem >= 2) {
+                        vip_bridge_snoop_host_tx(s, s->host_rx_buf,
+                                                 host_rem - 2);
+                    }
                 } else {
                     vip_handle_host_frame(s, s->host_rx_buf, host_rem - 2);
                 }
@@ -2942,6 +3236,11 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
                                          0x58f2u);
             vip_bridge_send_adc(s, 0, counts);
             vip_bridge_send_gpio_in(s, 8, 0, s->batt_dv >= 75);
+            /* PQ35 BEM 0x571 drives RH850 0x2d360 IPCL(0x06, 0x08) low-battery popups */
+            vip_bridge_send_can_bem(s);
+            /* Prompt RH850 0x11aa6 case 0x13 to emit fresh IPCL(0x08, 0x02, [0x8b]) */
+            uint8_t q[1] = { 0x13 };
+            vip_bridge_send_ipcl(s, 0x08, 0x03, q, sizeof(q));
         } else {
             vip_send_battery_voltage(s);
             uint16_t batt_cv = (uint16_t)(s->batt_dv * 10u);
@@ -3018,18 +3317,26 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         }
         vip_notify_host(s, "OK LIGHTS\n");
     } else if (sscanf(line, "OPS_CFG %d %d %d %d", &a, &b, &c, &d) == 4) {
+        bool was_enabled = vip_is_ops_enabled(s);
         s->ops_sensors[0] = (uint8_t)(a & 0xff);
         s->ops_sensors[1] = (uint8_t)(b & 0xff);
         s->ops_sensors[2] = (uint8_t)(c & 0xff);
         s->ops_sensors[3] = (uint8_t)(d & 0xff);
         if (s->bridge_enabled) {
-            /* PQ35 BAP PDC FSG_Setup (LSG 0x0A, FctId 0x0E) on CAN 0x6da */
-            uint8_t cfg[8] = {
-                0x42, (uint8_t)(0x80u | 0x0eu),
-                s->ops_sensors[0], s->ops_sensors[1],
-                s->ops_sensors[2], s->ops_sensors[3], 0, 0,
-            };
-            vip_bridge_send_can_rx(s, 0x6da, cfg, sizeof(cfg));
+            vip_bridge_send_can_gw_list(s);
+            if (!was_enabled && vip_is_ops_enabled(s) && s->bridge_boot_phase >= 7) {
+                s->bridge_boot_phase = 4;
+            } else if (vip_is_ops_enabled(s)) {
+                uint8_t setup[8] = {
+                    0x42, 0x8e,
+                    (uint8_t)MIN((int)s->ops_sensors[0], 4),
+                    (uint8_t)MIN((int)s->ops_sensors[1], 4),
+                    (uint8_t)MIN((int)s->ops_sensors[3], 4),
+                    (uint8_t)MIN((int)s->ops_sensors[2], 4),
+                    0x00, 0x00,
+                };
+                vip_bridge_send_can_rx(s, 0x6da, setup, sizeof(setup));
+            }
         } else {
             vip_send_ops_config(s);
         }
@@ -3129,8 +3436,13 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (sscanf(line, "ECALL %d", &a) == 1) {
         s->ecall_mute_pin = a ? 1 : 0;
         if (s->bridge_enabled) {
-            /* Active-low P8_1 (0=muted, 1=unmuted) */
+            /* Active-low P8_1 (0=muted, 1=unmuted) runs RH850 0x166d6 hw mute;
+             * also emit 0x08:0x02 [0x90] when stock PQ VIP omits it for HMI. */
             vip_bridge_send_gpio_in(s, 8, 1, s->ecall_mute_pin == 0);
+            if (!s->bridge_rx_saw_mute_in) {
+                uint8_t pl[2] = { 0x90, s->ecall_mute_pin };
+                vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
+            }
         } else {
             uint8_t pl[2] = { 0x90, s->ecall_mute_pin };
             vip_enqueue_ipcl(s, 0x08, 0x02, pl, sizeof(pl));
@@ -3139,10 +3451,15 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
     } else if (sscanf(line, "SAFECODE %d", &a) == 1) {
         s->safe_code_locked = a ? 1 : 0;
         if (s->bridge_enabled) {
-            /* Forward SAFE/component-protection lock via CAN 0x651 b0 */
-            uint8_t cp[7] = { (uint8_t)(s->safe_code_locked ? 0x01u : 0x00u),
+            /* Forward SAFE/component-protection lock via CAN 0x651 (b0 bit6+bit0);
+             * also emit 0x06:0x0c [0x01] when stock PQ VIP omits it for HMI. */
+            uint8_t cp[7] = { (uint8_t)(s->safe_code_locked ? 0x41u : 0x00u),
                               0, 0, 0, 0, 0, 0 };
             vip_bridge_send_can_rx(s, 0x651, cp, sizeof(cp));
+            if (!s->bridge_rx_saw_sc_state) {
+                uint8_t pl[2] = { 0x01, s->safe_code_locked };
+                vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+            }
         } else {
             uint8_t pl[2] = { 0x01, s->safe_code_locked };
             vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
@@ -3155,6 +3472,10 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             uint8_t df_cd[7] = { 0x05, 0x03, 0x00, 0xcd, 0x00, 0x01,
                                  (uint8_t)(s->delivery_mode ? 1 : 0) };
             vip_bridge_send_ipcl(s, 0x0e, 0x01, df_cd, sizeof(df_cd));
+            if (!s->bridge_rx_saw_sc_state) {
+                uint8_t pl[2] = { 0x02, s->delivery_mode };
+                vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
+            }
         } else {
             uint8_t pl[2] = { 0x02, s->delivery_mode };
             vip_enqueue_ipcl(s, 0x06, 0x0c, pl, sizeof(pl));
@@ -3306,6 +3627,14 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             }
             if (s->bridge_enabled) {
                 vip_bridge_send_tuner_set(s);
+                /* Command RH850 tuner (0x37396 case 0x65) to tune to the
+                 * simulated station so RH850 reads RIIC0 SAF775x + RDS PS! */
+                uint8_t tune[3] = {
+                    0x65,
+                    (uint8_t)((s->fm_freq >> 8) & 0xffu),
+                    (uint8_t)(s->fm_freq & 0xffu),
+                };
+                vip_bridge_send_ipcl(s, 0x05, 0x01, tune, sizeof(tune));
             } else {
                 vip_send_tuner_status(s);
             }
@@ -3527,6 +3856,7 @@ static void vip_mmio_write(void *opaque, hwaddr offset, uint64_t val, unsigned s
             if (flen >= 6 && flen <= s->mmio_tx_len) {
                 if (s->bridge_enabled) {
                     vip_bridge_enqueue_tx(s, s->mmio_tx_buf, flen);
+                    vip_bridge_snoop_host_tx(s, s->mmio_tx_buf + 2, flen - 4);
                 } else {
                     vip_handle_host_frame(s, s->mmio_tx_buf + 2, flen - 4);
                     vip_pulse_srq(s);
@@ -3649,6 +3979,14 @@ static void vip_reset_hold(Object *obj, ResetType type)
     }
     s->bridge_swc_cnt = 0;
     s->bridge_boot_phase = 0;
+    s->bridge_rx_saw_sc_state = false;
+    s->bridge_rx_saw_mute_in = false;
+    s->bridge_ops_active = false;
+    if (s->bridge_enabled && qemu_chr_fe_backend_connected(&s->bridge_chr) &&
+        s->bridge_can_timer) {
+        timer_mod(s->bridge_can_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 200);
+    }
     s->can_time_year = 26;
     s->can_time_month = 1;
     s->can_time_day = 1;
