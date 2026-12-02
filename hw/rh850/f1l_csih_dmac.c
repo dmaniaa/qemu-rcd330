@@ -71,7 +71,7 @@ static void bridge_handle_spi_req(RH850F1LCsihDmacState *s, uint8_t flags,
             address_space_read(&address_space_memory, tx_ch->dsa,
                                MEMTXATTRS_UNSPECIFIED, &b1, 1);
         }
-        uint16_t vip_len = ((uint16_t)s->tx_byte0 << 8) | b1;
+        uint16_t vip_len = ((uint16_t)(s->tx_byte0 & 0x0fu) << 8) | b1;
         if (vip_len >= 2 && vip_len <= VIP_BRIDGE_MAX_PAYLOAD &&
             vip_len > burst_len) {
             burst_len = vip_len;
@@ -155,52 +155,57 @@ static int bridge_chr_can_read(void *opaque)
 static void bridge_chr_read(void *opaque, const uint8_t *buf, int size)
 {
     RH850F1LCsihDmacState *s = opaque;
-    size_t copy_len;
+    size_t off = 0;
 
     if (size <= 0) {
         return;
     }
-    copy_len = MIN((size_t)size, sizeof(s->rx_buf) - s->rx_len);
-    memcpy(s->rx_buf + s->rx_len, buf, copy_len);
-    s->rx_len += copy_len;
 
-    while (s->rx_len >= sizeof(VipBridgeHdr)) {
-        uint32_t magic = ldl_le_p(s->rx_buf);
-        uint8_t mtype = s->rx_buf[4];
-        uint8_t flags = s->rx_buf[5];
-        uint16_t plen = lduw_le_p(s->rx_buf + 6);
-        size_t frame_len;
+    while (off < (size_t)size) {
+        size_t space = sizeof(s->rx_buf) - s->rx_len;
+        size_t copy_len = MIN((size_t)size - off, space);
+        memcpy(s->rx_buf + s->rx_len, buf + off, copy_len);
+        s->rx_len += copy_len;
+        off += copy_len;
 
-        if (magic != VIP_BRIDGE_MAGIC || plen > VIP_BRIDGE_MAX_PAYLOAD) {
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "rh850-f1l-csih-dmac: invalid bridge header "
-                          "(magic=0x%08x len=%u), resetting stream\n",
-                          magic, plen);
-            s->rx_len = 0;
-            break;
+        while (s->rx_len >= sizeof(VipBridgeHdr)) {
+            uint32_t magic = ldl_le_p(s->rx_buf);
+            uint8_t mtype = s->rx_buf[4];
+            uint8_t flags = s->rx_buf[5];
+            uint16_t plen = lduw_le_p(s->rx_buf + 6);
+            size_t frame_len;
+
+            if (magic != VIP_BRIDGE_MAGIC || plen > VIP_BRIDGE_MAX_PAYLOAD) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "rh850-f1l-csih-dmac: invalid bridge header "
+                              "(magic=0x%08x len=%u), resetting stream\n",
+                              magic, plen);
+                s->rx_len = 0;
+                break;
+            }
+
+            frame_len = sizeof(VipBridgeHdr) + plen;
+            if (s->rx_len < frame_len) {
+                break;
+            }
+
+            const uint8_t *payload = s->rx_buf + sizeof(VipBridgeHdr);
+            switch (mtype) {
+            case VIP_BRIDGE_SPI_REQ:
+                bridge_handle_spi_req(s, flags, payload, plen);
+                break;
+            case VIP_BRIDGE_CAN_RX:
+                bridge_handle_can_rx(s, payload, plen);
+                break;
+            default:
+                break;
+            }
+
+            if (s->rx_len > frame_len) {
+                memmove(s->rx_buf, s->rx_buf + frame_len, s->rx_len - frame_len);
+            }
+            s->rx_len -= frame_len;
         }
-
-        frame_len = sizeof(VipBridgeHdr) + plen;
-        if (s->rx_len < frame_len) {
-            break;
-        }
-
-        const uint8_t *payload = s->rx_buf + sizeof(VipBridgeHdr);
-        switch (mtype) {
-        case VIP_BRIDGE_SPI_REQ:
-            bridge_handle_spi_req(s, flags, payload, plen);
-            break;
-        case VIP_BRIDGE_CAN_RX:
-            bridge_handle_can_rx(s, payload, plen);
-            break;
-        default:
-            break;
-        }
-
-        if (s->rx_len > frame_len) {
-            memmove(s->rx_buf, s->rx_buf + frame_len, s->rx_len - frame_len);
-        }
-        s->rx_len -= frame_len;
     }
 }
 
@@ -307,6 +312,7 @@ static void csih_data_write(void *opaque, hwaddr addr, uint64_t val,
 {
     RH850F1LCsihDmacState *s = opaque;
     uint32_t word_off = addr & ~3u;
+    uint32_t cur;
 
     if (word_off >= RH850_F1L_CSIH3_DATA_SIZE) {
         return;
@@ -315,7 +321,18 @@ static void csih_data_write(void *opaque, hwaddr addr, uint64_t val,
         s->tx_byte0 = (uint8_t)(val & 0xffu);
         s->tx_byte0_valid = true;
     }
-    s->csih_data_regs[word_off / 4] = (uint32_t)val;
+    cur = s->csih_data_regs[word_off / 4];
+    if (size == 1) {
+        unsigned shift = (addr & 3) * 8;
+        s->csih_data_regs[word_off / 4] =
+            (cur & ~(0xffu << shift)) | (((uint32_t)val & 0xffu) << shift);
+    } else if (size == 2) {
+        unsigned shift = (addr & 2) * 8;
+        s->csih_data_regs[word_off / 4] =
+            (cur & ~(0xffffu << shift)) | (((uint32_t)val & 0xffffu) << shift);
+    } else {
+        s->csih_data_regs[word_off / 4] = (uint32_t)val;
+    }
 }
 
 static const MemoryRegionOps csih_data_ops = {

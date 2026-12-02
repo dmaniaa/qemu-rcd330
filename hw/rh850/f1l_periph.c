@@ -56,8 +56,12 @@ static uint64_t f1l_port_read(void *opaque, hwaddr addr, unsigned size)
     if (addr >= 0x0200 && addr < 0x0280) {
         int group = (addr - 0x0200) / 4;
         uint16_t v = port_read_ppr(s, group);
-        if ((addr & 3) == 1 && size == 1) {
-            return (v >> 8) & 0xff;
+        unsigned off = addr & 3;
+        if (off >= 2) {
+            return 0;
+        }
+        if (size == 1) {
+            return (v >> (off * 8)) & 0xffu;
         }
         return v;
     }
@@ -716,10 +720,23 @@ static void f1l_tauj_write(void *opaque, hwaddr addr, uint64_t val,
 {
     RH850F1LPeriphState *s = opaque;
     uint32_t word_off = addr & ~3u;
+    uint32_t cur;
+
     if (word_off >= RH850_F1L_TAUJ0_SIZE) {
         return;
     }
-    s->tauj_regs[word_off / 4] = (uint32_t)val;
+    cur = s->tauj_regs[word_off / 4];
+    if (size == 1) {
+        unsigned shift = (addr & 3) * 8;
+        s->tauj_regs[word_off / 4] =
+            (cur & ~(0xffu << shift)) | (((uint32_t)val & 0xffu) << shift);
+    } else if (size == 2) {
+        unsigned shift = (addr & 2) * 8;
+        s->tauj_regs[word_off / 4] =
+            (cur & ~(0xffffu << shift)) | (((uint32_t)val & 0xffffu) << shift);
+    } else {
+        s->tauj_regs[word_off / 4] = (uint32_t)val;
+    }
 }
 
 static const MemoryRegionOps f1l_tauj_ops = {
@@ -747,10 +764,23 @@ static void f1l_wdta_write(void *opaque, hwaddr addr, uint64_t val,
 {
     RH850F1LPeriphState *s = opaque;
     uint32_t word_off = addr & ~3u;
+    uint32_t cur;
+
     if (word_off >= RH850_F1L_WDTA0_SIZE) {
         return;
     }
-    s->wdta_regs[word_off / 4] = (uint32_t)val;
+    cur = s->wdta_regs[word_off / 4];
+    if (size == 1) {
+        unsigned shift = (addr & 3) * 8;
+        s->wdta_regs[word_off / 4] =
+            (cur & ~(0xffu << shift)) | (((uint32_t)val & 0xffu) << shift);
+    } else if (size == 2) {
+        unsigned shift = (addr & 2) * 8;
+        s->wdta_regs[word_off / 4] =
+            (cur & ~(0xffffu << shift)) | (((uint32_t)val & 0xffffu) << shift);
+    } else {
+        s->wdta_regs[word_off / 4] = (uint32_t)val;
+    }
 }
 
 static const MemoryRegionOps f1l_wdta_ops = {

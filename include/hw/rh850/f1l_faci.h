@@ -57,6 +57,7 @@ struct RH850F1LFaciState {
 
     /* Command sequencer state */
     uint8_t pending_cmd;
+    bool prog_count_set;
     uint16_t prog_words_left;
     uint16_t prog_words_idx;
     uint16_t prog_buf[16];

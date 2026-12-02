@@ -220,10 +220,13 @@ static int rh850_intc_decode(RH850INTCState *s, hwaddr addr, bool intc2,
     if (!intc2 && (addr & ~3) == INTC1_FIBD) {
         return R_RO0;
     }
-    if (intc2 && addr >= s->intc2_imr_offset + 4 &&
-        addr < s->intc2_imr_offset + 4 * DIV_ROUND_UP(s->nch, 32)) {
-        *idx = (addr - s->intc2_imr_offset) / 4;
-        return R_IMR;
+    if (intc2) {
+        uint64_t imr_base = s->intc2_imr_offset;
+        uint64_t imr_end = imr_base + 4ULL * DIV_ROUND_UP(s->nch, 32);
+        if (addr >= imr_base + 4 && addr < imr_end) {
+            *idx = (addr - imr_base) / 4;
+            return R_IMR;
+        }
     }
     return R_NONE;
 }

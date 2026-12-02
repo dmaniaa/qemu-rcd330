@@ -298,6 +298,7 @@ static void ostm_reset_hold(Object *obj, ResetType type)
     s->toe = 0;
     s->te = 0;
     s->ctl = 0;
+    s->emu = 0;
     s->base = 0;
     ostm_hold(s, false);
 }

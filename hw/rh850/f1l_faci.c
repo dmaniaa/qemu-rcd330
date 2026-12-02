@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -28,11 +29,17 @@
 
 static void faci_flush_dflash(RH850F1LFaciState *s)
 {
+    GError *gerr = NULL;
+
     if (!s->dflash_path || !s->dflash_buf || s->dflash_size == 0) {
         return;
     }
-    g_file_set_contents(s->dflash_path, (const char *)s->dflash_buf,
-                        s->dflash_size, NULL);
+    if (!g_file_set_contents(s->dflash_path, (const char *)s->dflash_buf,
+                             s->dflash_size, &gerr)) {
+        error_report("rh850-f1l-faci: failed to persist DataFlash '%s': %s",
+                     s->dflash_path, gerr ? gerr->message : "unknown error");
+        g_clear_error(&gerr);
+    }
 }
 
 static uint32_t faci_dflash_offset(RH850F1LFaciState *s, uint32_t addr)
@@ -175,10 +182,11 @@ static void faci_cmd_write(void *opaque, hwaddr addr, uint64_t val,
 
     /* Program data words phase */
     if (s->pending_cmd == 0xe8) {
-        if (s->prog_words_left == 0 && s->prog_words_idx == 0) {
-            /* Second write after 0xE8 is word count (1..16) */
+        if (!s->prog_count_set) {
+            /* Second write after 0xE8 is word count (0..16) */
             s->prog_words_left = MIN((uint16_t)(val & 0xff),
                                      (uint16_t)ARRAY_SIZE(s->prog_buf));
+            s->prog_count_set = true;
             return;
         }
         if (s->prog_words_left > 0) {
@@ -188,10 +196,11 @@ static void faci_cmd_write(void *opaque, hwaddr addr, uint64_t val,
             s->prog_words_left--;
             return;
         }
-        if (cmd == 0xd0) {
+        if (cmd == 0xd0 && s->prog_words_idx > 0) {
             faci_exec_program(s);
         }
         s->pending_cmd = 0;
+        s->prog_count_set = false;
         s->prog_words_idx = 0;
         s->prog_words_left = 0;
         return;
@@ -212,9 +221,11 @@ static void faci_cmd_write(void *opaque, hwaddr addr, uint64_t val,
         s->fastat = 0;
         s->fstatr = FSTATR_FRDY;
         s->pending_cmd = 0;
+        s->prog_count_set = false;
         break;
     case 0xb3: /* Forced Stop */
         s->pending_cmd = 0;
+        s->prog_count_set = false;
         s->prog_words_left = 0;
         s->prog_words_idx = 0;
         s->fstatr = FSTATR_FRDY;
@@ -223,6 +234,7 @@ static void faci_cmd_write(void *opaque, hwaddr addr, uint64_t val,
     case 0x20: /* Block Erase */
     case 0xe8: /* Program */
         s->pending_cmd = cmd;
+        s->prog_count_set = false;
         s->prog_words_left = 0;
         s->prog_words_idx = 0;
         break;

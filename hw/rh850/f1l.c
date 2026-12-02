@@ -243,7 +243,7 @@ static void rh850_f1l_init(MachineState *machine)
     memory_region_add_subregion_overlap(sysmem, RH850_F1L_DFLASH_BASE,
                                         &s->dflash, 1);
 
-    /* FACI DataFlash controller (0xFFA10000, 0xFFA12000, 0xFFA20000, 0xFFA00000) */
+    /* FACI DataFlash controller (0xFFA10000, 0xFFA12000, 0xFFA20000, 0xFFC62C00) */
     {
         SysBusDevice *faci_sbd;
         object_initialize_child(OBJECT(machine), "faci", &s->faci,
@@ -428,11 +428,18 @@ static void rh850_f1l_class_init(ObjectClass *oc, const void *data)
                                           "Optional 32 KiB DataFlash backing file");
 }
 
+static void rh850_f1l_finalize(Object *obj)
+{
+    RH850F1LMachineState *s = RH850_F1L_MACHINE(obj);
+    g_free(s->dflash_file);
+}
+
 static const TypeInfo rh850_f1l_types[] = {
     {
         .name          = TYPE_RH850_F1L_MACHINE,
         .parent        = TYPE_MACHINE,
         .instance_size = sizeof(RH850F1LMachineState),
+        .instance_finalize = rh850_f1l_finalize,
         .class_init    = rh850_f1l_class_init,
     },
 };
