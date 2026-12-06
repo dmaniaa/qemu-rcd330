@@ -18,7 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MQB_BAP_OUTBOX_CAP   512
+#define MQB_BAP_OUTBOX_CAP   2048
 #define MQB_BAP_MAX_PROP_LEN 68
 #define MQB_BAP_MAX_PROPS    512
 #define MQB_BAP_RX_SLOTS     4

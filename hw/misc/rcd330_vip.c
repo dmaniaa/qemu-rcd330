@@ -24,6 +24,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/misc/rcd330_alps_bt.h"
+#include "hw/misc/rcd330_mqb_bap.h"
 #include "hw/misc/rcd330_vip_bridge.h"
 #include "hw/ssi/ssi.h"
 #include "migration/vmstate.h"
@@ -154,6 +155,8 @@ struct Rcd330VipState {
     /* Tuner RF simulator settings forwarded to RH850 RIIC0 TEF6638/SAF775x */
     uint16_t fm_freq;       /* 10 kHz units (FM) or 1 kHz units (AM) */
     char rds_ps[9];         /* 8-char RDS PS name */
+    bool tuner_trace;       /* TUNER_TRACE -> passive EVT TUNERCMD / EVT TUNER */
+    bool car_trace;         /* CAR_TRACE -> passive EVT CAR (IPCL 0x0C:0x02) */
 
     /* Fast MMIO IPCL bridge (0x021fc000) bypassing imx-sdma */
     MemoryRegion mmio;
@@ -182,6 +185,8 @@ struct Rcd330VipState {
     QEMUTimer *bridge_can_timer;
     QEMUTimer *bridge_swc_timer;
     QEMUTimer *bridge_eol_timer;
+    QEMUTimer *bridge_bap_timer;
+    MqbBapState mqb_bap;
     uint8_t bridge_swc_cnt;
     uint8_t bridge_boot_phase;
     bool bridge_mqb_restarted;
@@ -234,6 +239,20 @@ static void vip_notify_host(Rcd330VipState *s, const char *msg)
     if (qemu_chr_fe_backend_connected(&s->chr)) {
         qemu_chr_fe_write_all(&s->chr, (const uint8_t *)msg, strlen(msg));
     }
+}
+
+static void vip_notify_hex_evt(Rcd330VipState *s, const char *prefix,
+                               const uint8_t *data, size_t len)
+{
+    if (!qemu_chr_fe_backend_connected(&s->chr) || !data || len == 0) {
+        return;
+    }
+    g_autoptr(GString) line = g_string_new(prefix);
+    for (size_t i = 0; i < len; i++) {
+        g_string_append_printf(line, "%02x", data[i]);
+    }
+    g_string_append_c(line, '\n');
+    vip_notify_host(s, line->str);
 }
 
 static void vip_pulse_srq(Rcd330VipState *s)
@@ -317,6 +336,9 @@ static void vip_inject_raw_ipcl(Rcd330VipState *s, uint8_t grp, uint8_t sub,
     crc = ipcl_crc16(frame, (size_t)(6 + plen));
     frame[6 + plen] = (uint8_t)((crc >> 8) & 0xffu);
     frame[7 + plen] = (uint8_t)(crc & 0xffu);
+    if (s->tuner_trace && grp == 0x05 && sub == 0x00 && plen > 0 && payload) {
+        vip_notify_hex_evt(s, "EVT TUNER ", payload, plen);
+    }
     vip_bridge_enqueue_rx_frame(s, frame, total);
 }
 
@@ -516,37 +538,29 @@ static uint32_t vip_bridge_ops_can_id(const Rcd330VipState *s)
 
 static void vip_bridge_push_mqb_bap_adp(Rcd330VipState *s)
 {
-    /* MQB RLIN30 EOL [0x03, 0x55] (32 B, 5532 0x49fc2):
-     * _Adp_Car_Function_List_Bap_0B3D[0..31]:
-     * byte[0x0A] = 0x01 enables BAP OPS/PDC (LSG 0x0A) on bus 0 (Infotainment). */
+    /* MQB RLIN30 EOL [0x03, 0x55] (bytes 0..31) & [0x03, 0x57] (bytes 32..63):
+     * _Adp_Car_Function_List_Bap_0B3D[0..63] enabling all 24 Car/Assist BAP
+     * LSGs (plus 0x0A OPS when enabled; 0x2D External Amp stays 0xFC). */
     if (!s->bridge_enabled || s->platform != 2) {
         return;
     }
-    uint8_t bap_adp[32];
-    memset(bap_adp, 0xfc, sizeof(bap_adp));
-    bap_adp[0x00] = 0x00;
-    bap_adp[0x1c] = 0x00;
-    if (vip_is_ops_enabled(s)) {
-        bap_adp[0x0a] = 0x01;
-    }
-    vip_bridge_send_eol(s, 0x03, 0x55, bap_adp, sizeof(bap_adp));
+    uint8_t lo[32], hi[32];
+    mqb_bap_fill_0b3d(vip_is_ops_enabled(s), lo, hi);
+    vip_bridge_send_eol(s, 0x03, 0x55, lo, sizeof(lo));
+    vip_bridge_send_eol(s, 0x03, 0x57, hi, sizeof(hi));
 }
 
 static void vip_bridge_push_mqb_carmenu_adp(Rcd330VipState *s)
 {
     /* MQB RLIN30 EOL [0x03, 0x53] (60 B, 5532 0x49fc2 -> 0x27bd6):
-     * _Adp_Car_Function_Adaptations_Gen2_0B3B:
-     * byte[2] bit0 = menu_display_pdc, bit1 = menu_display_pdc_clamp_15_off,
-     * required by MQB HMI VBAPProxy::0xb0600() to open the OPS popup. */
+     * _Adp_Car_Function_Adaptations_Gen2_0B3C:
+     * all 26 Car menu slots enabled (0x07; byte 2 gated by ops_enabled). */
     if (!s->bridge_enabled || s->platform != 2) {
         return;
     }
-    uint8_t adp_0b3b[60];
-    memset(adp_0b3b, 0, sizeof(adp_0b3b));
-    if (vip_is_ops_enabled(s)) {
-        adp_0b3b[2] = 0x03;
-    }
-    vip_bridge_send_eol(s, 0x03, 0x53, adp_0b3b, sizeof(adp_0b3b));
+    uint8_t adp_0b3c[60];
+    mqb_bap_fill_0b3c(vip_is_ops_enabled(s), adp_0b3c);
+    vip_bridge_send_eol(s, 0x03, 0x53, adp_0b3c, sizeof(adp_0b3c));
 }
 
 static void vip_bridge_push_mqb_mfl_adp(Rcd330VipState *s)
@@ -647,6 +661,11 @@ static void vip_bridge_send_can_ign(Rcd330VipState *s)
             0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00
         };
         vip_bridge_send_can_rx(s, 0x6b7, kombi2, sizeof(kombi2));
+        /* MQB Personalization CAN gate 0x16A9540A (bit 3 = 1 -> enabled) */
+        static const uint8_t perso[8] = {
+            0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        vip_bridge_send_can_rx(s, 0x16a9540au, perso, sizeof(perso));
         return;
     }
     /* PQ35 ZAS 0x575 (dlc=1 -> 0xfee01114): b0 bit0=CL_S, bit1=CL_15, bit3=CL_58 */
@@ -1051,6 +1070,61 @@ static void vip_bridge_send_can_mfa(Rcd330VipState *s, uint16_t spd, uint16_t co
 static void vip_bridge_push_coding(Rcd330VipState *s, bool live);
 static void vip_bridge_push_engmode(Rcd330VipState *s);
 
+static void vip_mqb_bap_can_send_cb(void *opaque, uint32_t can_id,
+                                    const uint8_t *data, uint8_t dlc)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    vip_bridge_send_can_rx(s, can_id, data, dlc);
+}
+
+static void vip_mqb_bap_clock_sync_cb(void *opaque, uint8_t year_2k,
+                                      uint8_t month, uint8_t day,
+                                      uint8_t hour, uint8_t min, uint8_t sec)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    s->can_time_year = year_2k;
+    s->can_time_month = month;
+    s->can_time_day = day;
+    s->can_time_hour = hour;
+    s->can_time_min = min;
+    s->can_time_sec = sec;
+    vip_bridge_send_can_odo_time(s);
+}
+
+static void vip_bridge_bap_arm(Rcd330VipState *s)
+{
+    if (s->bridge_bap_timer && s->mqb_bap.outbox_count > 0 &&
+        !timer_pending(s->bridge_bap_timer)) {
+        timer_mod(s->bridge_bap_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 10);
+    }
+}
+
+static void vip_bridge_bap_timer_cb(void *opaque)
+{
+    Rcd330VipState *s = RCD330_VIP(opaque);
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+        s->platform != 2) {
+        return;
+    }
+    mqb_bap_drain_outbox(&s->mqb_bap, 8);
+    if (s->mqb_bap.outbox_count > 0) {
+        timer_mod(s->bridge_bap_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 10);
+    }
+}
+
+static void vip_bridge_handle_can_tx(Rcd330VipState *s, uint32_t can_id,
+                                     const uint8_t *data, uint8_t dlc)
+{
+    if (s->platform != 2) {
+        return;
+    }
+    if (mqb_bap_on_can_tx(&s->mqb_bap, can_id, data, dlc)) {
+        vip_bridge_bap_arm(s);
+    }
+}
+
 static void vip_bridge_can_timer_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
@@ -1089,6 +1163,7 @@ static void vip_bridge_can_timer_cb(void *opaque)
         vip_bridge_send_can_gw_list(s);
         if (s->platform == 2) {
             vip_bridge_push_rvc_coding(s);
+            vip_bridge_push_mqb_bap_adp(s);
         }
         vip_bridge_push_coding(s, false);
         s->bridge_boot_phase = 4;
@@ -1096,13 +1171,17 @@ static void vip_bridge_can_timer_cb(void *opaque)
         vip_bridge_send_can_ign(s);
         vip_bridge_send_can_gw_list(s);
         if (s->platform == 2) {
-            vip_bridge_push_mqb_bap_adp(s);
+            if (s->bridge_eol_count > 0) {
+                /* Wait for 0B3D[0..63] EOL frames to land before ClearDTC */
+                timer_mod(s->bridge_can_timer,
+                          qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 200);
+                return;
+            }
             if (!s->bridge_mqb_restarted) {
                 /* UDS ClearDiagnosticInformation (0x14 FF FF FF) on MQB 5F CAN
                  * 0x773 runs 0x5f2aa (4-tick delay -> BAP_Stop() -> 0x6d2ac(0)
                  * -> 0x6d382 -> 0x88116(1) while BAP is STOPPED -> BAP_Start()),
-                 * cleanly latching RVC coding (DAT_ram_fedf22dd |= 1) without
-                 * resetting the MCU. Wait 1000 ms before phase 5 BAP_Config! */
+                 * cleanly latching RVC coding & 0B3D without resetting MCU. */
                 static const uint8_t uds_clear_dtc[8] = {
                     0x04, 0x14, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00
                 };
@@ -1145,6 +1224,8 @@ static void vip_bridge_can_timer_cb(void *opaque)
             if (vip_is_ops_enabled(s)) {
                 vip_bridge_send_can_ops_handshake(s);
             }
+            mqb_bap_start_all(&s->mqb_bap);
+            vip_bridge_bap_arm(s);
             s->bridge_boot_phase = 11;
         } else {
             if (vip_is_ops_enabled(s) && !s->bridge_ops_active) {
@@ -1213,6 +1294,11 @@ static void vip_bridge_can_timer_cb(void *opaque)
         vip_bridge_send_can_gw_list(s);
         vip_bridge_send_can_lang(s);
         vip_bridge_send_can_units(s);
+        if (s->platform == 2) {
+            mqb_bap_tick_500ms(&s->mqb_bap, s->speed_kmh, s->rpm,
+                               s->ext_temp_c);
+            vip_bridge_bap_arm(s);
+        }
     }
 
     timer_mod(s->bridge_can_timer,
@@ -1429,6 +1515,18 @@ static void vip_bridge_handle_spi_resp(Rcd330VipState *s,
                     if (mlen < 4 || off + mlen > vlen - 2) {
                         break;
                     }
+                    if (s->tuner_trace && payload[off + 2] == 0x05 &&
+                        payload[off + 3] == 0x00 && mlen > 4) {
+                        vip_notify_hex_evt(s, "EVT TUNER ",
+                                           payload + off + 4,
+                                           (size_t)(mlen - 4));
+                    }
+                    if (s->car_trace && payload[off + 2] == 0x0c &&
+                        payload[off + 3] == 0x02 && mlen > 4) {
+                        vip_notify_hex_evt(s, "EVT CAR ",
+                                           payload + off + 4,
+                                           (size_t)(mlen - 4));
+                    }
                     if (mlen >= 6 && payload[off + 2] == 0x0e &&
                         payload[off + 3] == 0x02 && payload[off + 4] == 0x02) {
                         uint8_t plat = payload[off + 5];
@@ -1525,6 +1623,18 @@ static void vip_bridge_feed_bytes(Rcd330VipState *s, const uint8_t *buf,
                     qemu_set_irq(s->rev_gpio_irq, payload[0] ? 1 : 0);
                 }
                 break;
+            case VIP_BRIDGE_CAN_TX:
+                if (plen >= 5) {
+                    uint32_t can_id = ldl_le_p(payload);
+                    uint8_t dlc = payload[4];
+                    if (dlc > 8) {
+                        dlc = 8;
+                    }
+                    if ((size_t)(5 + dlc) <= plen) {
+                        vip_bridge_handle_can_tx(s, can_id, payload + 5, dlc);
+                    }
+                }
+                break;
             default:
                 break;
             }
@@ -1568,6 +1678,10 @@ static void vip_bridge_event(void *opaque, QEMUChrEvent event)
         if (s->bridge_eol_timer) {
             timer_del(s->bridge_eol_timer);
         }
+        if (s->bridge_bap_timer) {
+            timer_del(s->bridge_bap_timer);
+        }
+        mqb_bap_reset(&s->mqb_bap);
         s->bridge_rx_len = 0;
         s->bridge_state = BRIDGE_ST_IDLE;
         s->bridge_tx_inflight = false;
@@ -1603,6 +1717,10 @@ static void vip_bridge_snoop_host_tx(Rcd330VipState *s,
             uint8_t grp = body[off + 2];
             uint8_t sub = body[off + 3];
             uint8_t cmd = body[off + 4];
+            if (s->tuner_trace && grp == 0x05 && sub == 0x01) {
+                vip_notify_hex_evt(s, "EVT TUNERCMD ",
+                                   body + off + 4, (size_t)(mlen - 4));
+            }
             if (grp == 0x0c && sub == 0x01 && cmd == 0x57 &&
                 !s->startup_synced) {
                 s->startup_synced = true;
@@ -2387,6 +2505,135 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         vip_bridge_send_can_climate(s, (uint8_t)a, (uint8_t)b,
                                     (uint8_t)c, (uint8_t)d);
         vip_notify_host(s, "OK CLIMATE\n");
+    } else if (sscanf(line, "CAR_RANGE %d", &a) == 1) {
+        if (!vip_require_bridge(s)) {
+            return;
+        }
+        if (s->platform != 2) {
+            vip_notify_host(s, "ERR MQB_ONLY\n");
+            return;
+        }
+        int km = (a < 0) ? 0 : (a > 9999 ? 9999 : a);
+        mqb_bap_set_range(&s->mqb_bap, (uint16_t)km);
+        vip_bridge_bap_arm(s);
+        vip_notify_host(s, "OK CAR_RANGE\n");
+    } else if (sscanf(line, "CAR_TRIP %d %d %d %d %d", &a, &b, &c, &d, &e) == 5) {
+        if (!vip_require_bridge(s)) {
+            return;
+        }
+        if (s->platform != 2) {
+            vip_notify_host(s, "ERR MQB_ONLY\n");
+            return;
+        }
+        if (a < 0 || a > 2) {
+            vip_notify_host(s, "ERR CAR_TRIP\n");
+            return;
+        }
+        uint32_t dist = (b < 0) ? 0u : (uint32_t)b;
+        uint32_t tmin = (c < 0) ? 0u : (uint32_t)c;
+        uint16_t spd  = (d < 0) ? 0u : (d > 65000 ? 65000u : (uint16_t)d);
+        uint16_t cons = (e < 0) ? 0u : (e > 65000 ? 65000u : (uint16_t)e);
+        mqb_bap_set_trip(&s->mqb_bap, (uint8_t)a, dist, tmin, spd, cons);
+        vip_bridge_bap_arm(s);
+        vip_notify_host(s, "OK CAR_TRIP\n");
+    } else if (sscanf(line, "CAR_DRIVE %d", &a) == 1) {
+        if (!vip_require_bridge(s)) {
+            return;
+        }
+        if (s->platform != 2) {
+            vip_notify_host(s, "ERR MQB_ONLY\n");
+            return;
+        }
+        mqb_bap_set_live_drive(&s->mqb_bap, a != 0);
+        vip_notify_host(s, "OK CAR_DRIVE\n");
+    } else if (sscanf(line, "CAR_WARN %63s", arg1) == 1) {
+        if (!vip_require_bridge(s)) {
+            return;
+        }
+        if (s->platform != 2) {
+            vip_notify_host(s, "ERR MQB_ONLY\n");
+            return;
+        }
+        mqb_bap_set_warning_preset(&s->mqb_bap, arg1);
+        vip_bridge_bap_arm(s);
+        vip_notify_host(s, "OK CAR_WARN\n");
+    } else if (sscanf(line, "CAR_SS %d %d", &a, &b) == 2) {
+        if (!vip_require_bridge(s)) {
+            return;
+        }
+        if (s->platform != 2) {
+            vip_notify_host(s, "ERR MQB_ONLY\n");
+            return;
+        }
+        uint8_t st = (a < 0) ? 0u : (a > 12 ? 12u : (uint8_t)a);
+        uint8_t rsn = (b < 0) ? 0u : (b > 255 ? 255u : (uint8_t)b);
+        mqb_bap_set_start_stop(&s->mqb_bap, st, rsn);
+        vip_bridge_bap_arm(s);
+        vip_notify_host(s, "OK CAR_SS\n");
+    } else if (sscanf(line, "CAR_TPMS %d", &a) == 1) {
+        if (!vip_require_bridge(s)) {
+            return;
+        }
+        if (s->platform != 2) {
+            vip_notify_host(s, "ERR MQB_ONLY\n");
+            return;
+        }
+        uint8_t st = (a < 0) ? 0u : (uint8_t)(a & 0x07);
+        mqb_bap_set_tpms(&s->mqb_bap, st);
+        vip_bridge_bap_arm(s);
+        vip_notify_host(s, "OK CAR_TPMS\n");
+    } else if (sscanf(line, "CAR_SVC %d %d %d %d", &a, &b, &c, &d) == 4) {
+        if (!vip_require_bridge(s)) {
+            return;
+        }
+        if (s->platform != 2) {
+            vip_notify_host(s, "ERR MQB_ONLY\n");
+            return;
+        }
+        uint16_t okm = (a < 0) ? 0u : (a > 65000 ? 65000u : (uint16_t)a);
+        uint16_t od  = (b < 0) ? 0u : (b > 65000 ? 65000u : (uint16_t)b);
+        uint16_t ikm = (c < 0) ? 0u : (c > 65000 ? 65000u : (uint16_t)c);
+        uint16_t id  = (d < 0) ? 0u : (d > 65000 ? 65000u : (uint16_t)d);
+        mqb_bap_set_service(&s->mqb_bap, okm, od, ikm, id);
+        vip_bridge_bap_arm(s);
+        vip_notify_host(s, "OK CAR_SVC\n");
+    } else if (sscanf(line, "CAR_CLIM %d %d %d %d %d %d",
+                      &a, &b, &c, &d, &e, &f) == 6) {
+        if (!vip_require_bridge(s)) {
+            return;
+        }
+        if (s->platform != 2) {
+            vip_notify_host(s, "ERR MQB_ONLY\n");
+            return;
+        }
+        uint8_t fl = (a < 20) ? 20u : (a > 70 ? 70u : (uint8_t)a);
+        uint8_t fr = (b < 20) ? 20u : (b > 70 ? 70u : (uint8_t)b);
+        uint8_t fan = (c < 0) ? 0u : (c > 12 ? 12u : (uint8_t)c);
+        uint8_t flg = (uint8_t)(d & 0xff);
+        uint8_t sl = (e < 0) ? 0u : (e > 3 ? 3u : (uint8_t)e);
+        uint8_t sr = (f < 0) ? 0u : (f > 3 ? 3u : (uint8_t)f);
+        mqb_bap_set_climate(&s->mqb_bap, fl, fr, fan, flg, sl, sr);
+        vip_bridge_bap_arm(s);
+        vip_notify_host(s, "OK CAR_CLIM\n");
+    } else if (sscanf(line, "CAR_FPA %d", &a) == 1) {
+        if (!vip_require_bridge(s)) {
+            return;
+        }
+        if (s->platform != 2) {
+            vip_notify_host(s, "ERR MQB_ONLY\n");
+            return;
+        }
+        uint8_t mode = (a < 0) ? 0u : (a > 15 ? 15u : (uint8_t)a);
+        mqb_bap_set_fpa(&s->mqb_bap, mode);
+        vip_bridge_bap_arm(s);
+        vip_notify_host(s, "OK CAR_FPA\n");
+    } else if (!strncmp(line, "CAR_TRACE ", 10)) {
+        if (sscanf(line + 10, "%d", &a) == 1 && (a == 0 || a == 1)) {
+            s->car_trace = (a != 0);
+            vip_notify_host(s, "OK CAR_TRACE\n");
+        } else {
+            vip_notify_host(s, "ERR CAR_TRACE\n");
+        }
     } else if (sscanf(line, "SWC %63s", arg1) == 1) {
         uint8_t mfl = 0x00;
         if (!strcmp(arg1, "VOL+")) {
@@ -2463,6 +2710,13 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             vip_notify_host(s, "OK TUNER\n");
         } else {
             vip_notify_host(s, "ERR TUNER\n");
+        }
+    } else if (!strncmp(line, "TUNER_TRACE ", 12)) {
+        if (sscanf(line + 12, "%d", &a) == 1 && (a == 0 || a == 1)) {
+            s->tuner_trace = (a != 0);
+            vip_notify_host(s, "OK TUNER_TRACE\n");
+        } else {
+            vip_notify_host(s, "ERR TUNER_TRACE\n");
         }
     } else if (!strncmp(line, "HOSTCMD ", 8)) {
         if (!vip_require_bridge(s)) {
@@ -2752,6 +3006,10 @@ static void vip_realize(SSIPeripheral *dev, Error **errp)
                                        vip_bridge_swc_timer_cb, s);
     s->bridge_eol_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
                                        vip_bridge_eol_timer_cb, s);
+    s->bridge_bap_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                       vip_bridge_bap_timer_cb, s);
+    mqb_bap_init(&s->mqb_bap, vip_mqb_bap_can_send_cb, s);
+    mqb_bap_set_clock_cb(&s->mqb_bap, vip_mqb_bap_clock_sync_cb, s);
     s->bridge_enabled = (qemu_chr_fe_get_driver(&s->bridge_chr) != NULL);
     if (s->bridge_enabled) {
         qemu_chr_fe_set_handlers(&s->bridge_chr, vip_bridge_can_receive,
@@ -2778,6 +3036,10 @@ static void vip_reset_hold(Object *obj, ResetType type)
     if (s->bridge_eol_timer) {
         timer_del(s->bridge_eol_timer);
     }
+    if (s->bridge_bap_timer) {
+        timer_del(s->bridge_bap_timer);
+    }
+    mqb_bap_reset(&s->mqb_bap);
     s->bridge_swc_cnt = 0;
     s->bridge_boot_phase = 0;
     s->bridge_mqb_restarted = false;
@@ -2835,6 +3097,8 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->can_lang_code = 0;
     s->fm_freq = 9580;
     pstrcpy(s->rds_ps, sizeof(s->rds_ps), "RCD 330 ");
+    s->tuner_trace = false;
+    s->car_trace = false;
     s->mmio_tx_len = 0;
     s->mmio_rx_len = 0;
     s->mmio_rx_pos = 0;

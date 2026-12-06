@@ -564,6 +564,10 @@ static void f1l_rscan_write(void *opaque, hwaddr addr, uint64_t val,
             s->rscan_fifo_count--;
         }
         rscan_update_fifo0_status(s);
+        if (s->rscan_fifo_count > 0) {
+            s->rscan_regs[0x00d8 / 4] |= (1u << 3); /* RFIF = 1 */
+            qemu_irq_pulse(s->rscan_rxf_irq);
+        }
         return;
     }
 
