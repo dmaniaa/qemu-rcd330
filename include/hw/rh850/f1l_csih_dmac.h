@@ -67,5 +67,7 @@ struct RH850F1LCsihDmacState {
 
 void rh850_f1l_csih_dmac_set_targets(DeviceState *dev, DeviceState *port,
                                      DeviceState *periph);
+void rh850_f1l_csih_send_can_tx(DeviceState *dev, uint32_t can_id,
+                                const uint8_t *data, uint8_t dlc);
 
 #endif /* HW_RH850_F1L_CSIH_DMAC_H */

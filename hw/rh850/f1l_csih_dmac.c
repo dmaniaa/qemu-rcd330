@@ -312,6 +312,23 @@ static void rev_irq_handler(void *opaque, int n, int level)
     bridge_send(s, VIP_BRIDGE_GPIO_REV, 0, &lvl, 1);
 }
 
+void rh850_f1l_csih_send_can_tx(DeviceState *dev, uint32_t can_id,
+                                const uint8_t *data, uint8_t dlc)
+{
+    RH850F1LCsihDmacState *s = RH850_F1L_CSIH_DMAC(dev);
+    uint8_t pkt[5 + 8];
+
+    if (dlc > 8) {
+        dlc = 8;
+    }
+    stl_le_p(pkt, can_id & 0x1fffffffu);
+    pkt[4] = dlc;
+    if (dlc > 0 && data) {
+        memcpy(pkt + 5, data, dlc);
+    }
+    bridge_send(s, VIP_BRIDGE_CAN_TX, 0, pkt, (uint16_t)(5 + dlc));
+}
+
 /* =========================================================================
  * CSIH3 MMIO (CTL @ 0xFFD86000, DATA @ 0xFFD87000)
  * ========================================================================= */

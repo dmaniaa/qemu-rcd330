@@ -416,6 +416,15 @@ static void rscan_update_fifo0_status(RH850F1LPeriphState *s)
     s->rscan_regs[0x00d8 / 4] = rfsts;
 }
 
+void rh850_f1l_rscan_set_tx_cb(DeviceState *dev, RH850F1LCanTxCb cb,
+                               void *opaque)
+{
+    RH850F1LPeriphState *s = RH850_F1L_PERIPH(dev);
+
+    s->rscan_tx_cb = cb;
+    s->rscan_tx_opaque = opaque;
+}
+
 bool rh850_f1l_rscan_inject_frame(DeviceState *dev, uint32_t can_id,
                                   const uint8_t *data, uint8_t dlc)
 {
@@ -561,6 +570,75 @@ static void f1l_rscan_write(void *opaque, hwaddr addr, uint64_t val,
     /* RFSTS0 (+0xD8): firmware clears RFIF (bit 3) by writing 0 to it */
     if (word_off == 0x00d8) {
         rscan_update_fifo0_status(s);
+        return;
+    }
+
+    /* TMCp (+0x0250..0x025F, ch 0 TX buffers p=0..15): bit 0 (TMTR) starts TX */
+    if (addr >= 0x0250 && addr < 0x0260) {
+        bool fired = false;
+        for (unsigned i = 0; i < size && (addr + i) < 0x0260; i++) {
+            uint8_t bval = (uint8_t)((val >> (i * 8u)) & 0xffu);
+            if (!(bval & 0x01u)) {
+                continue;
+            }
+            uint32_t p = (uint32_t)(addr + i - 0x0250);
+            uint32_t msg_base = (0x1000u + p * 0x10u) / 4;
+            uint32_t tmid = s->rscan_regs[msg_base + 0];
+            uint32_t tmptr = s->rscan_regs[msg_base + 1];
+            uint32_t tmdf0 = s->rscan_regs[msg_base + 2];
+            uint32_t tmdf1 = s->rscan_regs[msg_base + 3];
+            uint32_t can_id = tmid & 0x1fffffffu;
+            uint8_t dlc = (uint8_t)((tmptr >> 28) & 0x0fu);
+            if (dlc > 8) {
+                dlc = 8;
+            }
+            uint8_t data[8] = {
+                (uint8_t)(tmdf0 & 0xffu),
+                (uint8_t)((tmdf0 >> 8) & 0xffu),
+                (uint8_t)((tmdf0 >> 16) & 0xffu),
+                (uint8_t)((tmdf0 >> 24) & 0xffu),
+                (uint8_t)(tmdf1 & 0xffu),
+                (uint8_t)((tmdf1 >> 8) & 0xffu),
+                (uint8_t)((tmdf1 >> 16) & 0xffu),
+                (uint8_t)((tmdf1 >> 24) & 0xffu),
+            };
+
+            /* Clear TMTR bit 0 in TMCp */
+            uint32_t tmc_addr = 0x0250u + p;
+            uint32_t tmc_shift = (tmc_addr & 3u) * 8u;
+            s->rscan_regs[tmc_addr / 4] &= ~(0x01u << tmc_shift);
+
+            /* Mark TMSTSp (+0x02D0 + p) TMTRF = 0b10 (0x04 = TX complete) */
+            uint32_t sts_addr = 0x02d0u + p;
+            uint32_t sts_shift = (sts_addr & 3u) * 8u;
+            s->rscan_regs[sts_addr / 4] =
+                (s->rscan_regs[sts_addr / 4] & ~(0xffu << sts_shift)) |
+                (0x04u << sts_shift);
+
+            /* Set bit p in TMTCSTS0 (+0x0370) */
+            s->rscan_regs[0x0370 / 4] |= (1u << p);
+
+            if (s->rscan_tx_cb) {
+                s->rscan_tx_cb(s->rscan_tx_opaque, can_id, data, dlc);
+            }
+            fired = true;
+        }
+        if (fired) {
+            qemu_irq_pulse(s->rscan_tx_irq);
+        }
+        return;
+    }
+
+    /* TMSTSp (+0x02D0..0x02DF): firmware clears TMTRF bits [2:1] in TX ISR */
+    if (addr >= 0x02d0 && addr < 0x02e0) {
+        for (unsigned i = 0; i < size && (addr + i) < 0x02e0; i++) {
+            uint8_t bval = (uint8_t)((val >> (i * 8u)) & 0xffu);
+            uint32_t p = (uint32_t)(addr + i - 0x02d0);
+            if ((bval & 0x06u) == 0) {
+                s->rscan_regs[0x0370 / 4] &= ~(1u << p);
+            }
+        }
+        return;
     }
 }
 
@@ -1360,6 +1438,7 @@ static void f1l_periph_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->riic_ti_irq);   /* 3 -> ch 70 */
     sysbus_init_irq(sbd, &s->riic_te_irq);   /* 4 -> ch 71 */
     sysbus_init_irq(sbd, &s->rlin0_rx_irq);  /* 5 -> ch 27 */
+    sysbus_init_irq(sbd, &s->rscan_tx_irq);  /* 6 -> ch 18 */
 }
 
 static void f1l_periph_finalize(Object *obj)
@@ -1414,8 +1493,8 @@ static const VMStateDescription vmstate_f1l_can_frame = {
 
 static const VMStateDescription vmstate_f1l_periph = {
     .name = TYPE_RH850_F1L_PERIPH,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = f1l_periph_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(rscan_regs, RH850F1LPeriphState,

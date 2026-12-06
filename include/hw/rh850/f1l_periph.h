@@ -46,6 +46,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(RH850F1LPeriphState, RH850_F1L_PERIPH)
 #define RH850_F1L_INTP_KL30_IRQ   35  /* P8_0   (KL30 battery OK, falling edge) */
 #define RH850_F1L_INTP9_IRQ       141
 #define RH850_F1L_RSCAN_RXF_IRQ   15
+#define RH850_F1L_RSCAN_TX_IRQ    18  /* INTRCAN0TRX */
 #define RH850_F1L_RLIN30_RX_IRQ   27  /* INTUR0R (RLIN30 EOL UART RX) */
 #define RH850_F1L_RIIC0_TI_IRQ    68  /* INTRIIC0TI  (0x19f2e -> 0x195fa) */
 #define RH850_F1L_RIIC0_TE_IRQ    69  /* INTRIIC0TEI (0x19fb2 -> 0x19644) */
@@ -69,7 +70,10 @@ typedef struct RH850F1LCanFrame {
     uint32_t df1;
 } RH850F1LCanFrame;
 
-#define RH850_F1L_RSCAN_FIFO_DEPTH 16
+#define RH850_F1L_RSCAN_FIFO_DEPTH 256
+
+typedef void (*RH850F1LCanTxCb)(void *opaque, uint32_t can_id,
+                                const uint8_t *data, uint8_t dlc);
 
 struct RH850F1LPortState {
     SysBusDevice parent_obj;
@@ -113,6 +117,7 @@ struct RH850F1LPeriphState {
     MemoryRegion rlin_mmio;
 
     qemu_irq rscan_rxf_irq;
+    qemu_irq rscan_tx_irq;
     qemu_irq riic_ee_irq;
     qemu_irq riic_ri_irq;
     qemu_irq riic_ti_irq;
@@ -124,6 +129,8 @@ struct RH850F1LPeriphState {
     RH850F1LCanFrame rscan_fifo[RH850_F1L_RSCAN_FIFO_DEPTH];
     uint32_t rscan_fifo_head;
     uint32_t rscan_fifo_count;
+    RH850F1LCanTxCb rscan_tx_cb;
+    void *rscan_tx_opaque;
 
     /* RIIC0 + virtual SAF775x/TEF6638 tuner responder */
     uint32_t riic_regs[RH850_F1L_RIIC0_SIZE / 4];
@@ -166,6 +173,8 @@ void rh850_f1l_port_set_input(DeviceState *dev, int group, int bit, bool level);
 void rh850_f1l_port_queue_vol_steps(DeviceState *dev, int8_t steps);
 bool rh850_f1l_rscan_inject_frame(DeviceState *dev, uint32_t can_id,
                                   const uint8_t *data, uint8_t dlc);
+void rh850_f1l_rscan_set_tx_cb(DeviceState *dev, RH850F1LCanTxCb cb,
+                               void *opaque);
 void rh850_f1l_adca_set_channel(DeviceState *dev, uint8_t ch, uint16_t counts);
 void rh850_f1l_tuner_set(DeviceState *dev, uint16_t freq, uint8_t band,
                          uint8_t signal, const uint8_t rds_ps[8]);

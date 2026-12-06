@@ -232,6 +232,12 @@ static void rh850_f1l_load_image(const char *filename)
     rom_add_blob_fixed("rh850-f1l.cflash", buf, len, RH850_F1L_CFLASH_BASE);
 }
 
+static void f1l_can_tx_forward(void *opaque, uint32_t can_id,
+                               const uint8_t *data, uint8_t dlc)
+{
+    rh850_f1l_csih_send_can_tx(DEVICE(opaque), can_id, data, dlc);
+}
+
 static void rh850_f1l_init(MachineState *machine)
 {
     RH850F1LMachineState *s = RH850_F1L_MACHINE(machine);
@@ -405,6 +411,9 @@ static void rh850_f1l_init(MachineState *machine)
         sysbus_connect_irq(periph_sbd, 5,
                            qdev_get_gpio_in(DEVICE(&s->intc),
                                             RH850_F1L_RLIN30_RX_IRQ));
+        sysbus_connect_irq(periph_sbd, 6,
+                           qdev_get_gpio_in(DEVICE(&s->intc),
+                                            RH850_F1L_RSCAN_TX_IRQ));
     }
 
     /* CSIH3 SPI Slave + DMAC + VipBridgeMsg socket bridge */
@@ -431,6 +440,8 @@ static void rh850_f1l_init(MachineState *machine)
         qdev_connect_gpio_out_named(DEVICE(&s->port), "rev", 0,
                                     qdev_get_gpio_in_named(DEVICE(&s->csih_dmac),
                                                            "rev", 0));
+        rh850_f1l_rscan_set_tx_cb(DEVICE(&s->periph), f1l_can_tx_forward,
+                                  DEVICE(&s->csih_dmac));
     }
 
     if (machine->kernel_filename) {
