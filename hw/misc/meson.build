@@ -182,4 +182,4 @@ system_ss.add(when: 'CONFIG_AXIADO_CLK', if_true: files('axiado_clk.c'))
 
 # Qualcomm Hexagon DSP subsystems
 system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.c'))
-system_ss.add(when: 'CONFIG_RCD330_VIP', if_true: files('rcd330_vip.c', 'rcd330_alps_bt.c'))
+system_ss.add(when: 'CONFIG_RCD330_VIP', if_true: files('rcd330_vip.c', 'rcd330_mqb_bap.c', 'rcd330_alps_bt.c'))
