@@ -10,6 +10,7 @@
 #include "qapi/error.h"
 #include "chardev/char.h"
 #include "hw/arm/fsl-imx6.h"
+#include "hw/audio/imx6_asrc.h"
 #include "hw/arm/boot.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev-properties.h"
@@ -261,6 +262,20 @@ static void rcd330_init(MachineState *machine)
                            qdev_get_gpio_in(gic, FSL_IMX6_IPU1_ERROR_IRQ));
         sysbus_connect_irq(SYS_BUS_DEVICE(ipu), 1,
                            qdev_get_gpio_in(gic, FSL_IMX6_IPU1_SYNC_IRQ));
+    }
+
+    /*
+     * i.MX6 ASRC (0x02034000, IRQ 50).  Without it mxc_asrc's
+     * asrc_start_conv() spins forever on ASRCFG.INIRQx with IRQs masked as
+     * soon as opt/media's media_player opens hw:0,2 (asrc_esai).
+     */
+    {
+        DeviceState *asrc = qdev_new(TYPE_IMX6_ASRC);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(asrc), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(asrc), 0, FSL_IMX6_ASRC_ADDR);
+        sysbus_connect_irq(SYS_BUS_DEVICE(asrc), 0,
+                           qdev_get_gpio_in(DEVICE(&s->soc.a9mpcore.gic),
+                                            FSL_IMX6_ASRC_IRQ));
     }
 
     /*

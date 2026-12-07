@@ -90,6 +90,19 @@ static bool imx_sdma_match_uart(uint32_t per_addr, hwaddr *base_out,
     return false;
 }
 
+/*
+ * A p2p channel context (3.0.35 sdma_load_context, DMA_DEV_TO_DEV) carries
+ * two peripheral addresses (gReg[2] source, gReg[6] destination) and two
+ * DMA events; memory<->peripheral contexts carry one event and at most one
+ * distinct peripheral block (UART scripts repeat the same base).
+ */
+static bool imx_sdma_is_p2p(const IMXSDMAChannel *c)
+{
+    return c->shp_addr && c->per_addr &&
+           (c->shp_addr & ~0x3fffu) != (c->per_addr & ~0x3fffu) &&
+           ctpop32(c->event_mask0) + ctpop32(c->event_mask1) >= 2;
+}
+
 static void imx_sdma_update_irq(IMXSDMAState *s)
 {
     /*
@@ -402,6 +415,15 @@ static void imx_sdma_bh_cb(void *opaque)
             } else {
                 imx_sdma_complete_uart_rx(c, uart_base, false);
             }
+        } else if (imx_sdma_is_p2p(c)) {
+            /*
+             * Peripheral-to-peripheral (e.g. ASRC output -> ESAI TX for
+             * asrc_esai): the p2p script runs until the channel is disabled
+             * and never completes a BD or raises H_INTR; 3.0.35
+             * sdma_tasklet() logs "Unvalid SDMA MODE!" for a mode-3 IRQ.
+             * No data is moved, so just leave the channel enabled.
+             */
+            c->pending = false;
         } else {
             qemu_log_mask(LOG_UNIMP,
                           "%s: ch %d DMA for non-UART per_addr 0x%08x\n",

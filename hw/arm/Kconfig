@@ -189,6 +189,7 @@ config RCD330
     depends on TCG && ARM
     select FSL_IMX6
     select IMX6_IPU
+    select IMX6_ASRC
     select ATMEL_MXT
     select RCD330_VIP
 
