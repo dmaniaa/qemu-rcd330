@@ -2554,7 +2554,10 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             vip_notify_host(s, "ERR MQB_ONLY\n");
             return;
         }
-        mqb_bap_set_warning_preset(&s->mqb_bap, arg1);
+        if (!mqb_bap_set_warning_preset(&s->mqb_bap, arg1)) {
+            vip_notify_host(s, "ERR CAR_WARN\n");
+            return;
+        }
         vip_bridge_bap_arm(s);
         vip_notify_host(s, "OK CAR_WARN\n");
     } else if (sscanf(line, "CAR_SS %d %d", &a, &b) == 2) {

@@ -356,9 +356,10 @@ static void encode_service_props(MqbBapState *st, uint16_t oil_km,
                                  uint16_t oil_days, uint16_t insp_km,
                                  uint16_t insp_days, bool emit)
 {
-    /* LSG 0x12 FctID 0x10..0x13 (5532 0x6a152/0x6a196/0x6a21a):
-     *   0x10/0x12 distance: [state<<4 | unit(0=km), LE16(km / 100) (0..2047)]
-     *   0x11/0x13 days:     [state(1), LE16(days)] */
+    /* LSG 0x12 FctID 0x10..0x13 (5532 0x6a152/0x6a196/0x6a1e6/0x6a21a + HMI 0x28b718):
+     *   status: 2 = regular countdown shown on HMI, 3 = service due/overdue (0/1 hidden!)
+     *   0x10/0x12 distance: [status<<4 | unit(0=km), LE16(km / 100) (0..0x7ff)]
+     *   0x11/0x13 days:     [status, LE16(days) (0..0x7ff)] */
     uint16_t ikm100 = (uint16_t)(insp_km / 100u);
     uint16_t okm100 = (uint16_t)(oil_km / 100u);
     if (ikm100 > 0x7ffu) {
@@ -367,10 +368,20 @@ static void encode_service_props(MqbBapState *st, uint16_t oil_km,
     if (okm100 > 0x7ffu) {
         okm100 = 0x7ffu;
     }
-    uint8_t b10[3] = { 0x10, (uint8_t)(ikm100 & 0xffu), (uint8_t)(ikm100 >> 8) };
-    uint8_t b11[3] = { 0x01, (uint8_t)(insp_days & 0xffu), (uint8_t)(insp_days >> 8) };
-    uint8_t b12[3] = { 0x10, (uint8_t)(okm100 & 0xffu), (uint8_t)(okm100 >> 8) };
-    uint8_t b13[3] = { 0x01, (uint8_t)(oil_days & 0xffu), (uint8_t)(oil_days >> 8) };
+    if (insp_days > 0x7ffu) {
+        insp_days = 0x7ffu;
+    }
+    if (oil_days > 0x7ffu) {
+        oil_days = 0x7ffu;
+    }
+    uint8_t ik_st = (insp_km == 0u) ? 0x03u : 0x02u;
+    uint8_t id_st = (insp_days == 0u) ? 0x03u : 0x02u;
+    uint8_t ok_st = (oil_km == 0u) ? 0x03u : 0x02u;
+    uint8_t od_st = (oil_days == 0u) ? 0x03u : 0x02u;
+    uint8_t b10[3] = { (uint8_t)(ik_st << 4), (uint8_t)(ikm100 & 0xffu), (uint8_t)(ikm100 >> 8) };
+    uint8_t b11[3] = { id_st, (uint8_t)(insp_days & 0xffu), (uint8_t)(insp_days >> 8) };
+    uint8_t b12[3] = { (uint8_t)(ok_st << 4), (uint8_t)(okm100 & 0xffu), (uint8_t)(okm100 >> 8) };
+    uint8_t b13[3] = { od_st, (uint8_t)(oil_days & 0xffu), (uint8_t)(oil_days >> 8) };
     set_prop(st, 0x12, 0x10, b10, 3);
     set_prop(st, 0x12, 0x11, b11, 3);
     set_prop(st, 0x12, 0x12, b12, 3);
@@ -400,6 +411,8 @@ static void encode_climate_props(MqbBapState *st, uint8_t fl_c2, uint8_t fr_c2,
                         (uint8_t)(fan <= 12u ? fan : 12u) };
     uint8_t sl[1]   = { (uint8_t)(seat_l <= 3u ? seat_l : 3u) };
     uint8_t sr[1]   = { (uint8_t)(seat_r <= 3u ? seat_r : 3u) };
+    /* LSG 0x03 Aux Heater FctID 0x14 (5532 0x67d02): bit0 = heating active */
+    uint8_t aux[1]  = { (uint8_t)((flags & 0x08u) ? 1u : 0u) };
 
     set_prop(st, 0x01, 0x11, ac, 1);
     set_prop(st, 0x01, 0x12, auto_b, 1);
@@ -410,6 +423,7 @@ static void encode_climate_props(MqbBapState *st, uint8_t fl_c2, uint8_t fr_c2,
     set_prop(st, 0x01, 0x21, t_fr, 2);
     set_prop(st, 0x01, 0x24, dist, 5);
     set_prop(st, 0x01, 0x25, sr, 1);
+    set_prop(st, 0x03, 0x14, aux, 1);
 
     if (emit) {
         enqueue_bap_msg(st, 0x01, MQB_BAP_OP_STATUS, 0x11, ac, 1);
@@ -419,7 +433,9 @@ static void encode_climate_props(MqbBapState *st, uint8_t fl_c2, uint8_t fr_c2,
         enqueue_bap_msg(st, 0x01, MQB_BAP_OP_STATUS, 0x1E, dist, 5);
         enqueue_bap_msg(st, 0x01, MQB_BAP_OP_STATUS, 0x1F, sl, 1);
         enqueue_bap_msg(st, 0x01, MQB_BAP_OP_STATUS, 0x21, t_fr, 2);
+        enqueue_bap_msg(st, 0x01, MQB_BAP_OP_STATUS, 0x24, dist, 5);
         enqueue_bap_msg(st, 0x01, MQB_BAP_OP_STATUS, 0x25, sr, 1);
+        enqueue_bap_msg(st, 0x03, MQB_BAP_OP_STATUS, 0x14, aux, 1);
     }
 }
 
@@ -435,9 +451,9 @@ static void populate_defaults(MqbBapState *st)
         }
     }
 
-    /* LSG 0x01 Climate FSG_Setup (2-zone front + feature bit) */
+    /* LSG 0x01 Climate FSG_Setup (0x12 = 2-zone + bit4 0x10 so 5532 0x66df2 keeps 0x12 Fan/AUTO) */
     {
-        uint8_t s01[8] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02 };
+        uint8_t s01[8] = { 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02 };
         set_prop(st, 0x01, 0x0E, s01, sizeof(s01));
     }
     encode_climate_props(st, 43, 43, 3, 0x03, 0, 0, false);
@@ -509,7 +525,7 @@ static void populate_defaults(MqbBapState *st)
     encode_trip_prop(st, 1, false);
     encode_trip_prop(st, 2, false);
 
-    /* LSG 0x11 Clock (12:00:00, 2026-06-15) */
+    /* LSG 0x11 Clock (5532 0x62cfc: 0x10=Date [year_2k, month, day], 0x11=Time [h, m, s]) */
     st->clk_year_2k = 26;
     st->clk_month = 6;
     st->clk_day = 15;
@@ -518,12 +534,12 @@ static void populate_defaults(MqbBapState *st)
     st->clk_sec = 0;
     {
         uint8_t s11[1] = { 0x01 };
+        uint8_t dt[3]  = { st->clk_year_2k, st->clk_month, st->clk_day };
         uint8_t tm[3]  = { st->clk_hour, st->clk_min, st->clk_sec };
-        uint8_t dt[3]  = { st->clk_day, st->clk_month, st->clk_year_2k };
         uint8_t dst[1] = { 0x01 };
         set_prop(st, 0x11, 0x0E, s11, 1);
-        set_prop(st, 0x11, 0x10, tm, 3);
-        set_prop(st, 0x11, 0x11, dt, 3);
+        set_prop(st, 0x11, 0x10, dt, 3);
+        set_prop(st, 0x11, 0x11, tm, 3);
         set_prop(st, 0x11, 0x13, dst, 1);
     }
 
@@ -536,9 +552,9 @@ static void populate_defaults(MqbBapState *st)
         set_prop(st, 0x13, 0x0E, s13, 1);
     }
 
-    /* LSG 0x17 FPA / Driving Profile (Normal = 2) */
+    /* LSG 0x17 FPA / Driving Profile (5532 0x61f5c: s17[0] bits[7:1]=all 7 profiles; Normal=2) */
     {
-        uint8_t s17[6] = { 0x01, 0x01, 0x01, 0x01, 0x00, 0x00 };
+        uint8_t s17[6] = { 0xFE, 0x01, 0x01, 0x01, 0x00, 0x00 };
         uint8_t mode[1] = { 0x02 }; /* Normal */
         uint8_t m2[2] = { 0x02, 0x00 };
         set_prop(st, 0x17, 0x0E, s17, 6);
@@ -672,8 +688,8 @@ static void send_lsg_handshake(MqbBapState *st, const MqbLsgDesc *d,
         {0x13,0x10},{0x13,0x11},{0x13,0x12},{0x13,0x13},
         {0x13,0x14},{0x13,0x15},{0x13,0x16},
         {0x11,0x10},{0x11,0x11},{0x11,0x13},
-        {0x01,0x11},{0x01,0x12},{0x01,0x15},{0x01,0x1B},
-        {0x01,0x1F},{0x01,0x21},{0x01,0x25},
+        {0x01,0x11},{0x01,0x12},{0x01,0x15},{0x01,0x1B},{0x01,0x1E},
+        {0x01,0x1F},{0x01,0x21},{0x01,0x24},{0x01,0x25},{0x03,0x14},
         {0x17,0x11},{0x17,0x12},
         {0x27,0x13},{0x0E,0x10},
         {0x07,0x10},{0x07,0x11},{0x07,0x12},{0x07,0x13},
@@ -696,22 +712,49 @@ void mqb_bap_start_all(MqbBapState *st)
     }
 }
 
+static uint16_t write_status_array_hdr(uint8_t *out, uint8_t asg_taid,
+                                       uint8_t total, uint8_t mode,
+                                       uint16_t start, uint16_t elements)
+{
+    /* Verified 5532 0x6dec0 -> 0x5bd62:
+     *   8-bit indexing ((mode & 0x80) == 0): 5 B [asg_taid, total, mode, start, elements]
+     *  16-bit indexing ((mode & 0x80) != 0): 7 B [asg_taid, total, mode, start_lo, start_hi, elem_lo, elem_hi] */
+    out[0] = asg_taid;
+    out[1] = total;
+    out[2] = mode;
+    if ((mode & 0x80u) == 0u) {
+        out[3] = (uint8_t)(start & 0xffu);
+        out[4] = (uint8_t)(elements & 0xffu);
+        return 5u;
+    }
+    out[3] = (uint8_t)(start & 0xffu);
+    out[4] = (uint8_t)((start >> 8) & 0xffu);
+    out[5] = (uint8_t)(elements & 0xffu);
+    out[6] = (uint8_t)((elements >> 8) & 0xffu);
+    return 7u;
+}
+
 static void handle_get_array(MqbBapState *st, uint8_t lsg, uint8_t fct,
                              const uint8_t *payload, uint16_t len)
 {
     uint8_t asg_taid = (len >= 1) ? payload[0] : 0x00u;
-    uint8_t mode = (len >= 2) ? payload[1] : 0x00u;
-    uint8_t start = (len >= 3) ? payload[2] : 0x00u;
+    uint8_t mode     = (len >= 2) ? payload[1] : 0x00u;
+    uint16_t start   = 0u;
+    if ((mode & 0x80u) == 0u) {
+        start = (len >= 3) ? payload[2] : 0u;
+    } else if (len >= 4) {
+        start = (uint16_t)(payload[2] | ((uint16_t)payload[3] << 8));
+    }
 
-    if (lsg == 0x27 && fct == 0x10) {
-        /* Start-Stop reasons array */
+    if (lsg == 0x27 && (fct == 0x10 || fct == 0x11 || fct == 0x12)) {
+        /* Start-Stop reasons array (0x10..0x12) */
         uint8_t count = (st->ss_reason != 0) ? 1u : 0u;
-        uint8_t rsp[8] = { asg_taid, count, mode, start, 0, 0, 0, 0 };
-        uint16_t rlen = 4;
+        uint8_t rsp[12];
+        uint16_t hlen = write_status_array_hdr(rsp, asg_taid, count, mode, start, count);
+        uint16_t rlen = hlen;
         if (count > 0) {
-            rsp[4] = 0x01; /* pos 1 */
-            rsp[5] = st->ss_reason;
-            rlen = 6;
+            rsp[rlen++] = 0x01; /* pos 1 */
+            rsp[rlen++] = st->ss_reason;
         }
         enqueue_bap_msg(st, lsg, MQB_BAP_OP_STATUS, fct, rsp, rlen);
         return;
@@ -724,19 +767,18 @@ static void handle_get_array(MqbBapState *st, uint8_t lsg, uint8_t fct,
             0x02, 8, 'D','r','i','v','e','r',' ','2',
             0x03, 5, 'G','u','e','s','t'
         };
-        uint8_t rsp[4 + sizeof(kProfiles)];
-        rsp[0] = asg_taid;
-        rsp[1] = 3; /* total elements */
-        rsp[2] = mode;
-        rsp[3] = start;
-        memcpy(rsp + 4, kProfiles, sizeof(kProfiles));
-        enqueue_bap_msg(st, lsg, MQB_BAP_OP_STATUS, fct, rsp, sizeof(rsp));
+        uint8_t rsp[7 + sizeof(kProfiles)];
+        uint16_t hlen = write_status_array_hdr(rsp, asg_taid, 3, mode, start, 3);
+        memcpy(rsp + hlen, kProfiles, sizeof(kProfiles));
+        enqueue_bap_msg(st, lsg, MQB_BAP_OP_STATUS, fct, rsp,
+                        (uint16_t)(hlen + sizeof(kProfiles)));
         return;
     }
 
-    /* Generic empty StatusArray matching TAID */
-    uint8_t rsp[4] = { asg_taid, 0x00, mode, start };
-    enqueue_bap_msg(st, lsg, MQB_BAP_OP_STATUS, fct, rsp, sizeof(rsp));
+    /* Generic empty StatusArray matching TAID & indexing width */
+    uint8_t rsp[7];
+    uint16_t hlen = write_status_array_hdr(rsp, asg_taid, 0, mode, start, 0);
+    enqueue_bap_msg(st, lsg, MQB_BAP_OP_STATUS, fct, rsp, hlen);
 }
 
 static void dispatch_bap_msg(MqbBapState *st, uint8_t lsg, uint8_t op,
@@ -819,17 +861,17 @@ static void dispatch_bap_msg(MqbBapState *st, uint8_t lsg, uint8_t op,
         return;
     }
 
-    /* Special Property: LSG 0x11 Clock Time/Date SetGet syncs clock_cb */
+    /* Special Property: LSG 0x11 Clock Date (0x10) / Time (0x11) SetGet (5532 0x62cfc) */
     if (lsg == 0x11 && (fct == 0x10 || fct == 0x11) &&
         op == MQB_BAP_OP_SETGET && len >= 3) {
         if (fct == 0x10) {
+            st->clk_year_2k = payload[0];
+            st->clk_month   = payload[1];
+            st->clk_day     = payload[2];
+        } else {
             st->clk_hour = payload[0];
             st->clk_min  = payload[1];
             st->clk_sec  = payload[2];
-        } else {
-            st->clk_day     = payload[0];
-            st->clk_month   = payload[1];
-            st->clk_year_2k = payload[2];
         }
         set_prop(st, 0x11, fct, payload, 3);
         enqueue_bap_msg(st, 0x11, MQB_BAP_OP_STATUS, fct, payload, 3);
@@ -1069,7 +1111,7 @@ void mqb_bap_tick_500ms(MqbBapState *st, uint16_t speed_kmh,
                 t->avg_spd_kmh10 = (uint16_t)(speed_kmh * 10u);
             }
             if (inst_cons > 0) {
-                t->avg_cons_10 = (uint16_t)((t->avg_cons_10 * 7u + inst_cons) / 8u);
+                t->avg_cons_10 = (uint16_t)((t->avg_cons_10 * 7u + inst_cons + 4u) / 8u);
             }
         }
     }
@@ -1146,31 +1188,39 @@ static bool streq_ci(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
-void mqb_bap_set_warning_preset(MqbBapState *st, const char *preset)
+bool mqb_bap_set_warning_preset(MqbBapState *st, const char *preset)
 {
     uint8_t w[6] = {0};
-    st->warn_preset = 0;
-    if (preset) {
-        if (streq_ci(preset, "low_fuel")) {
-            st->warn_preset = 1;
-            w[0] = 0x01; w[1] = 0x01;
-        } else if (streq_ci(preset, "washer")) {
-            st->warn_preset = 2;
-            w[0] = 0x01; w[2] = 0x02;
-        } else if (streq_ci(preset, "tpms")) {
-            st->warn_preset = 3;
-            w[0] = 0x01; w[3] = 0x04;
-            mqb_bap_set_tpms(st, 1);
-        } else if (streq_ci(preset, "bulb")) {
-            st->warn_preset = 4;
-            w[0] = 0x01; w[4] = 0x08;
-        } else if (streq_ci(preset, "oil")) {
-            st->warn_preset = 5;
-            w[0] = 0x02; w[5] = 0x10;
+    if (!preset) {
+        return false;
+    }
+    if (streq_ci(preset, "none")) {
+        st->warn_preset = 0;
+        if (st->tpms_status != 0) {
+            mqb_bap_set_tpms(st, 0);
         }
+    } else if (streq_ci(preset, "low_fuel")) {
+        st->warn_preset = 1;
+        w[0] = 0x01; w[1] = 0x01;
+    } else if (streq_ci(preset, "washer")) {
+        st->warn_preset = 2;
+        w[0] = 0x01; w[2] = 0x02;
+    } else if (streq_ci(preset, "tpms")) {
+        st->warn_preset = 3;
+        w[0] = 0x01; w[3] = 0x04;
+        mqb_bap_set_tpms(st, 1);
+    } else if (streq_ci(preset, "bulb")) {
+        st->warn_preset = 4;
+        w[0] = 0x01; w[4] = 0x08;
+    } else if (streq_ci(preset, "oil")) {
+        st->warn_preset = 5;
+        w[0] = 0x02; w[5] = 0x10;
+    } else {
+        return false;
     }
     set_prop(st, 0x07, 0x10, w, 6);
     enqueue_bap_msg(st, 0x07, MQB_BAP_OP_STATUS, 0x10, w, 6);
+    return true;
 }
 
 void mqb_bap_set_start_stop(MqbBapState *st, uint8_t state, uint8_t reason)
@@ -1182,6 +1232,13 @@ void mqb_bap_set_start_stop(MqbBapState *st, uint8_t state, uint8_t reason)
     st->ss_reason = reason;
     set_prop(st, 0x27, 0x13, &state, 1);
     enqueue_bap_msg(st, 0x27, MQB_BAP_OP_STATUS, 0x13, &state, 1);
+
+    /* Notify RH850 array manager via ChangedArray (op=5, 5532 0x6a646 -> 0x6df9e)
+     * so VIP fetches the updated Start-Stop reason array with GetArray. */
+    uint8_t chg[4] = { 0x00, 0x00, 0x00, (uint8_t)(reason ? 1u : 0u) };
+    enqueue_bap_msg(st, 0x27, MQB_BAP_OP_STATUS_ACK, 0x10, chg, sizeof(chg));
+    enqueue_bap_msg(st, 0x27, MQB_BAP_OP_STATUS_ACK, 0x11, chg, sizeof(chg));
+    enqueue_bap_msg(st, 0x27, MQB_BAP_OP_STATUS_ACK, 0x12, chg, sizeof(chg));
 }
 
 void mqb_bap_set_tpms(MqbBapState *st, uint8_t status)

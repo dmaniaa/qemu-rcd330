@@ -135,7 +135,7 @@ void mqb_bap_set_trip(MqbBapState *st, uint8_t bank, uint32_t dist_km10,
                       uint32_t time_min, uint16_t avg_spd_kmh10,
                       uint16_t cons_10);
 void mqb_bap_set_live_drive(MqbBapState *st, bool enable);
-void mqb_bap_set_warning_preset(MqbBapState *st, const char *preset);
+bool mqb_bap_set_warning_preset(MqbBapState *st, const char *preset);
 void mqb_bap_set_start_stop(MqbBapState *st, uint8_t state, uint8_t reason);
 void mqb_bap_set_tpms(MqbBapState *st, uint8_t status);
 void mqb_bap_set_service(MqbBapState *st, uint16_t oil_km, uint16_t oil_days,

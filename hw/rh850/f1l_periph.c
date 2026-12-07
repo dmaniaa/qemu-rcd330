@@ -405,12 +405,16 @@ static void rscan_update_fifo0_status(RH850F1LPeriphState *s)
 {
     uint32_t rfsts = s->rscan_regs[0x00d8 / 4];
 
-    rfsts &= ~(0x0000ff01u);
+    rfsts &= ~(0x0000ff03u);
     if (s->rscan_fifo_count == 0) {
         rfsts |= 0x00000001u; /* RFEMP = 1 */
         s->rscan_regs[0x0238 / 4] |= 0x00000001u; /* FESTS bit 0 = empty */
     } else {
-        rfsts |= (s->rscan_fifo_count & 0xffu) << 8;
+        uint32_t mc = (s->rscan_fifo_count > 0xffu) ? 0xffu : s->rscan_fifo_count;
+        rfsts |= mc << 8;
+        if (s->rscan_fifo_count >= RH850_F1L_RSCAN_FIFO_DEPTH) {
+            rfsts |= 0x00000002u; /* RFFLL = 1 */
+        }
         s->rscan_regs[0x0238 / 4] &= ~0x00000001u;
     }
     s->rscan_regs[0x00d8 / 4] = rfsts;
