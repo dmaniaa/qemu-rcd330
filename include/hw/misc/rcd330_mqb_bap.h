@@ -95,6 +95,8 @@ typedef struct MqbBapState {
     MqbBapTripBank trips[3]; /* 0=Since Start, 1=Long-Term, 2=Since Refueling */
     bool           live_drive;
     uint8_t        live_tick_div;
+    int8_t         ext_temp_c;
+    uint8_t        temp_unit_f; /* 0=C, 1=F (tracks LSG 0x13:0x11) */
     uint8_t        warn_preset;
     uint8_t        ss_state;
     uint8_t        ss_reason;
@@ -135,6 +137,8 @@ void mqb_bap_set_trip(MqbBapState *st, uint8_t bank, uint32_t dist_km10,
                       uint32_t time_min, uint16_t avg_spd_kmh10,
                       uint16_t cons_10);
 void mqb_bap_set_live_drive(MqbBapState *st, bool enable);
+void mqb_bap_set_outside_temp(MqbBapState *st, int8_t ext_temp_c,
+                              uint8_t temp_unit_f);
 bool mqb_bap_set_warning_preset(MqbBapState *st, const char *preset);
 void mqb_bap_set_start_stop(MqbBapState *st, uint8_t state, uint8_t reason);
 void mqb_bap_set_tpms(MqbBapState *st, uint8_t status);

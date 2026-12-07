@@ -654,11 +654,14 @@ static void vip_bridge_send_can_ign(Rcd330VipState *s)
         vip_bridge_send_can_rx(s, 0x3c0, kl, sizeof(kl));
         vip_bridge_send_can_rx(s, 0x585, sysinfo, sizeof(sysinfo));
         vip_bridge_send_can_rx(s, 0x3be, m14, sizeof(m14));
-        /* MQB Kombi_02 0x6B7 (dlc=8): signals instrument cluster connected
-         * (KBI_Kilometerstand != 0x1FFFD -> vnim_cluster_connect_indicate = 1)
-         * so ROW MQB safecode.obj enables EOL bypass [0x01, 0x1C]. */
-        static const uint8_t kombi2[8] = {
-            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00
+        /* MQB Kombi_02 0x6B7 (dlc=8):
+         *   b0 = filtered outside temp (0.5 C, -50 offset)
+         *   b3 = 0x01 signals instrument cluster connected
+         *   (KBI_Kilometerstand != 0x1FFFD -> vnim_cluster_connect_indicate = 1)
+         *   so ROW MQB safecode.obj enables EOL bypass [0x01, 0x1C]. */
+        uint8_t kombi2[8] = {
+            (uint8_t)((s->ext_temp_c + 50) * 2),
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
         };
         vip_bridge_send_can_rx(s, 0x6b7, kombi2, sizeof(kombi2));
         /* MQB Personalization CAN gate 0x16A9540A (bit 3 = 1 -> enabled) */
@@ -748,10 +751,12 @@ static void vip_bridge_send_can_kombi(Rcd330VipState *s)
             0x00, 0x00,
             (uint8_t)(s->handbrake ? 0x01u : 0x00u),
         };
-        /* MQB Kombi_02 0x6B7 (dlc=8): b0 = filtered outside temp (0.5 C, -50 offset) */
+        /* MQB Kombi_02 0x6B7 (dlc=8):
+         *   b0 = filtered outside temp (0.5 C, -50 offset)
+         *   b3 = 0x01 preserves KBI_Kilometerstand cluster-connected flag */
         uint8_t kombi2[8] = {
             (uint8_t)((s->ext_temp_c + 50) * 2),
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
         };
         vip_bridge_send_can_rx(s, 0x3da, gw71, sizeof(gw71));
         vip_bridge_send_can_rx(s, 0x6b7, kombi2, sizeof(kombi2));
@@ -2303,6 +2308,10 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         }
         s->ext_temp_c = (int8_t)a;
         vip_bridge_send_can_kombi(s);
+        if (s->platform == 2) {
+            mqb_bap_set_outside_temp(&s->mqb_bap, s->ext_temp_c,
+                                     s->mqb_bap.temp_unit_f);
+        }
         vip_notify_host(s, "OK TEMP\n");
     } else if (sscanf(line, "LANG %d %d", &a, &b) == 2) {
         if (!vip_require_bridge(s)) {

@@ -302,6 +302,35 @@ static void enqueue_bap_msg(MqbBapState *st, uint8_t lsg, uint8_t op,
     }
 }
 
+static void encode_outside_temp_prop(MqbBapState *st, bool emit)
+{
+    /* LSG 0x0F FctID 0x20 OutdoorTemperature (5532 VIP 0x5ed4e/0x5ed06 ->
+     * IPCL 0x0C:0x02 sub 0x55 -> HMI VBAPProxy 0xb718c + status bar 0x2adec):
+     *   [0..1] = LE int16 temperature in tenths (-580 .. +1710 = -58.0..+171.0)
+     *            in the active unit (HMI divides by 10.0f directly, no C->F conv)
+     *   [2]    = unit (0 = C, 1 = F)
+     *   [3]    = validity (1 = valid; 0 = init/hidden; 2 = invalid/error) */
+    int32_t tenths = st->temp_unit_f
+        ? ((int32_t)st->ext_temp_c * 18 + 320)
+        : ((int32_t)st->ext_temp_c * 10);
+    if (tenths < -580) {
+        tenths = -580;
+    } else if (tenths > 1710) {
+        tenths = 1710;
+    }
+    uint16_t raw = (uint16_t)(int16_t)tenths;
+    uint8_t b[4] = {
+        (uint8_t)(raw & 0xffu),
+        (uint8_t)((raw >> 8) & 0xffu),
+        (uint8_t)(st->temp_unit_f ? 1u : 0u),
+        0x01u,
+    };
+    set_prop(st, 0x0F, 0x20, b, sizeof(b));
+    if (emit) {
+        enqueue_bap_msg(st, 0x0F, MQB_BAP_OP_STATUS, 0x20, b, sizeof(b));
+    }
+}
+
 static void encode_range_prop(MqbBapState *st, bool emit)
 {
     /* LSG 0x0F FctID 0x16 (5532 0x5e5a4): 6 bytes */
@@ -499,14 +528,17 @@ static void populate_defaults(MqbBapState *st)
         set_prop(st, 0x0D, 0x22, p_act, 3);
     }
 
-    /* LSG 0x0E TPMS (RKA+ enabled, status OK) */
+    /* LSG 0x0E Exterior Mirrors (5532 0x67996 -> IPCL 0x2c/0x6e -> HMI 0x287804
+     * VBAPProxy::OnSetBAPFolderInPark: bit0=sync, bit1=lower-in-reverse, bit2=fold) */
     {
         uint8_t s0e[1] = { 0x01 };
+        uint8_t mir[1] = { 0x07 }; /* sync + lower-in-reverse + fold-on-park enabled */
         set_prop(st, 0x0E, 0x0E, s0e, 1);
+        set_prop(st, 0x0E, 0x10, mir, 1);
         st->tpms_status = 0;
     }
 
-    /* LSG 0x0F BC / MFA (5532 0x5dc92/0x5e5a4/0x5e806) */
+    /* LSG 0x0F BC / MFA (5532 0x5dc92/0x5e5a4/0x5e806/0x5ed4e) */
     {
         uint8_t s0f[3] = { 0xF1, 0x00, 0x01 };
         set_prop(st, 0x0F, 0x0E, s0f, 3);
@@ -515,11 +547,14 @@ static void populate_defaults(MqbBapState *st)
         uint8_t cur_cons[6] = { 0x40, 0x00, 0x00, 0xFF, 0xFF, 0x00 }; /* 6.4 L/100km */
         set_prop(st, 0x0F, 0x15, cur_cons, 6);
     }
+    st->ext_temp_c = 21;
+    st->temp_unit_f = 0;
     st->range_km = 520;
     st->range_m_used = 0;
     st->trips[0] = (MqbBapTripBank){ 425, 48, 530, 64, 0, 0 };
     st->trips[1] = (MqbBapTripBank){ 12840, 1410, 546, 68, 0, 0 };
     st->trips[2] = (MqbBapTripBank){ 2680, 295, 545, 65, 0, 0 };
+    encode_outside_temp_prop(st, false);
     encode_range_prop(st, false);
     encode_trip_prop(st, 0, false);
     encode_trip_prop(st, 1, false);
@@ -683,7 +718,7 @@ static void send_lsg_handshake(MqbBapState *st, const MqbLsgDesc *d,
     /* Push key telemetry properties for primary Car/Climate/Status LSGs */
     static const struct { uint8_t lsg; uint8_t fct; } kKeyProps[] = {
         {0x0F,0x10},{0x0F,0x12},{0x0F,0x15},{0x0F,0x16},
-        {0x0F,0x18},{0x0F,0x19},{0x0F,0x1A},
+        {0x0F,0x18},{0x0F,0x19},{0x0F,0x1A},{0x0F,0x20},
         {0x12,0x10},{0x12,0x11},{0x12,0x12},{0x12,0x13},
         {0x13,0x10},{0x13,0x11},{0x13,0x12},{0x13,0x13},
         {0x13,0x14},{0x13,0x15},{0x13,0x16},
@@ -852,12 +887,14 @@ static void dispatch_bap_msg(MqbBapState *st, uint8_t lsg, uint8_t op,
         return;
     }
 
-    /* Special Property: LSG 0x0E FctID 0x10 TPMS SET clears warning */
-    if (lsg == 0x0E && fct == 0x10 && op == MQB_BAP_OP_SETGET) {
-        st->tpms_status = 0;
-        uint8_t ok[1] = { 0x00 };
-        set_prop(st, 0x0E, 0x10, ok, 1);
-        enqueue_bap_msg(st, 0x0E, MQB_BAP_OP_STATUS, 0x10, ok, 1);
+    /* Special Property: LSG 0x13 FctID 0x11 Temperature Unit (5532 HMI 0xb2d64 ->
+     * VIP 0x468c8 case 2 -> prop 0x000e -> LSG 0x13:0x11). Syncs OutdoorTemperature. */
+    if (lsg == 0x13 && fct == 0x11 && op == MQB_BAP_OP_SETGET && len >= 1) {
+        uint8_t u = (payload[0] != 0) ? 1u : 0u;
+        st->temp_unit_f = u;
+        set_prop(st, 0x13, 0x11, &u, 1);
+        enqueue_bap_msg(st, 0x13, MQB_BAP_OP_STATUS, 0x11, &u, 1);
+        encode_outside_temp_prop(st, true);
         return;
     }
 
@@ -1174,6 +1211,14 @@ void mqb_bap_set_live_drive(MqbBapState *st, bool enable)
     st->live_tick_div = 0;
 }
 
+void mqb_bap_set_outside_temp(MqbBapState *st, int8_t ext_temp_c,
+                              uint8_t temp_unit_f)
+{
+    st->ext_temp_c = ext_temp_c;
+    st->temp_unit_f = temp_unit_f ? 1u : 0u;
+    encode_outside_temp_prop(st, true);
+}
+
 static bool streq_ci(const char *a, const char *b)
 {
     while (*a && *b) {
@@ -1190,15 +1235,17 @@ static bool streq_ci(const char *a, const char *b)
 
 bool mqb_bap_set_warning_preset(MqbBapState *st, const char *preset)
 {
+    /* Note: stock 5532 / 8.5.9.9 MQB VIP only decodes LSG 0x07 FctID 0x0F/0x17
+     * (Factory Reset) and HMI has no Vehicle Status fault-list page. Retained
+     * on LSG 0x07:0x10 for custom VIP/HMI experimentation without touching
+     * LSG 0x0E (Exterior Mirrors). */
     uint8_t w[6] = {0};
     if (!preset) {
         return false;
     }
     if (streq_ci(preset, "none")) {
         st->warn_preset = 0;
-        if (st->tpms_status != 0) {
-            mqb_bap_set_tpms(st, 0);
-        }
+        st->tpms_status = 0;
     } else if (streq_ci(preset, "low_fuel")) {
         st->warn_preset = 1;
         w[0] = 0x01; w[1] = 0x01;
@@ -1208,7 +1255,7 @@ bool mqb_bap_set_warning_preset(MqbBapState *st, const char *preset)
     } else if (streq_ci(preset, "tpms")) {
         st->warn_preset = 3;
         w[0] = 0x01; w[3] = 0x04;
-        mqb_bap_set_tpms(st, 1);
+        st->tpms_status = 1;
     } else if (streq_ci(preset, "bulb")) {
         st->warn_preset = 4;
         w[0] = 0x01; w[4] = 0x08;
@@ -1243,9 +1290,9 @@ void mqb_bap_set_start_stop(MqbBapState *st, uint8_t state, uint8_t reason)
 
 void mqb_bap_set_tpms(MqbBapState *st, uint8_t status)
 {
+    /* Note: LSG 0x0E is Exterior Mirrors (not TPMS), and stock 5532/8.5.9.9
+     * HMI has no TPMS warning banner (only the TPMS SET store-pressure button). */
     st->tpms_status = (uint8_t)(status & 0x07u);
-    set_prop(st, 0x0E, 0x10, &st->tpms_status, 1);
-    enqueue_bap_msg(st, 0x0E, MQB_BAP_OP_STATUS, 0x10, &st->tpms_status, 1);
 }
 
 void mqb_bap_set_service(MqbBapState *st, uint16_t oil_km, uint16_t oil_days,
