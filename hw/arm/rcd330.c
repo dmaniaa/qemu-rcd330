@@ -217,6 +217,18 @@ static void rcd330_reset_secondary(ARMCPU *cpu,
 {
 }
 
+static void rcd330_attach_sd_card(DriveInfo *dinfo, DeviceState *usdhc_dev)
+{
+    if (!dinfo) {
+        return;
+    }
+    DeviceState *card = qdev_new(TYPE_SD_CARD);
+    qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
+                            &error_fatal);
+    qdev_realize_and_unref(card, qdev_get_child_bus(usdhc_dev, "sd-bus"),
+                           &error_fatal);
+}
+
 static void rcd330_init(MachineState *machine)
 {
     Rcd330MachineState *s = RCD330_MACHINE(machine);
@@ -362,18 +374,11 @@ static void rcd330_init(MachineState *machine)
         }
     }
 
-    /* Attach -sd drive to uSDHC1 (sdhci-esdhc-imx.0 -> mmcblk0 on Visteon Eagle) */
-    {
-        DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
-        if (dinfo) {
-            DeviceState *card = qdev_new(TYPE_SD_CARD);
-            qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
-                                    &error_fatal);
-            qdev_realize_and_unref(
-                card, qdev_get_child_bus(DEVICE(&s->soc.usdhc[0]), "sd-bus"),
-                &error_fatal);
-        }
-    }
+    /* Attach -sd drive (index=0) to uSDHC1 (sdhci-esdhc-imx.0 -> mmcblk0 on Visteon Eagle) */
+    rcd330_attach_sd_card(drive_get(IF_SD, 0, 0), DEVICE(&s->soc.usdhc[0]));
+
+    /* Attach optional second SD drive (index=1) to uSDHC2 (mmcblk1) for persistent /pss */
+    rcd330_attach_sd_card(drive_get(IF_SD, 0, 1), DEVICE(&s->soc.usdhc[1]));
 
     s->bootinfo.loader_start = FSL_IMX6_MMDC_ADDR;
     s->bootinfo.board_id = MACH_TYPE_MX6Q_EAGLE;
