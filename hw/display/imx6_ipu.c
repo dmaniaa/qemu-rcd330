@@ -13,6 +13,7 @@
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "hw/display/framebuffer.h"
+#include "migration/vmstate.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "system/address-spaces.h"
@@ -467,12 +468,35 @@ static void imx6_ipu_reset(DeviceState *dev)
     }
 }
 
+static int imx6_ipu_post_load(void *opaque, int version_id)
+{
+    IMX6IPUState *s = IMX6_IPU(opaque);
+    s->have_prev_fb = false;
+    s->prev_bpp = 0;
+    s->prev_fg_active = false;
+    imx6_ipu_update_irq(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_imx6_ipu = {
+    .name = TYPE_IMX6_IPU,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = imx6_ipu_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER_POINTER_UNSAFE(regs, IMX6IPUState, 1, IMX6_IPU_SIZE),
+        VMSTATE_TIMER_PTR(vsync_timer, IMX6IPUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void imx6_ipu_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = imx6_ipu_realize;
     device_class_set_legacy_reset(dc, imx6_ipu_reset);
+    dc->vmsd = &vmstate_imx6_ipu;
     dc->desc = "i.MX6 IPUv3 Display Controller";
 }
 

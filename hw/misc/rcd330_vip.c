@@ -82,7 +82,7 @@ struct Rcd330VipState {
 
     /* SPI IPCL transfer state */
     bool cs_active;
-    SpiPhase phase;
+    uint32_t phase;
     uint16_t hdr_idx;
     uint8_t hdr_rx[2];
     uint8_t hdr_tx[2];
@@ -3171,6 +3171,23 @@ static int vip_post_load(void *opaque, int version_id)
     if (s->mmio_rx_pos > s->mmio_rx_len) {
         s->mmio_rx_pos = s->mmio_rx_len;
     }
+    if (s->key_head < 0 || s->key_head >= 64) {
+        s->key_head = 0;
+    }
+    if (s->key_tail < 0 || s->key_tail >= 64) {
+        s->key_tail = 0;
+    }
+    if (s->key_count < 0 || s->key_count > 64) {
+        s->key_count = 0;
+    }
+    if (s->phase > SPI_PHASE_ACK) {
+        s->phase = SPI_PHASE_HDR;
+    }
+    if (s->coding_len > sizeof(s->coding)) {
+        s->coding_len = sizeof(s->coding);
+    }
+    s->part_num[sizeof(s->part_num) - 1] = '\0';
+    s->rds_ps[sizeof(s->rds_ps) - 1] = '\0';
     s->cmd_len = 0;
     s->cmd_overflow = false;
     s->bridge_rx_len = 0;
@@ -3179,6 +3196,8 @@ static int vip_post_load(void *opaque, int version_id)
     s->bridge_eol_head = 0;
     s->bridge_eol_tail = 0;
     s->bridge_eol_count = 0;
+    qemu_set_irq(s->srq_irq, s->srq_low ? 0 : 1);
+    qemu_set_irq(s->rev_gpio_irq, s->rev_gear ? 0 : 1);
     return 0;
 }
 
@@ -3195,16 +3214,20 @@ static const VMStateDescription vmstate_ipcl_frame = {
 
 static const VMStateDescription vmstate_rcd330_vip = {
     .name = TYPE_RCD330_VIP,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .post_load = vip_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_SSI_PERIPHERAL(parent_obj, Rcd330VipState),
         VMSTATE_BOOL(knob_a_level, Rcd330VipState),
         VMSTATE_BOOL(srq_low, Rcd330VipState),
         VMSTATE_INT32(knob_pending_steps, Rcd330VipState),
+        VMSTATE_TIMER_PTR(srq_timer, Rcd330VipState),
+        VMSTATE_TIMER_PTR(knob_timer, Rcd330VipState),
+        VMSTATE_BOOL(pwr_btn_down, Rcd330VipState),
         VMSTATE_UINT16(held_keys_mask, Rcd330VipState),
         VMSTATE_BOOL(cs_active, Rcd330VipState),
+        VMSTATE_UINT32(phase, Rcd330VipState),
         VMSTATE_UINT16(hdr_idx, Rcd330VipState),
         VMSTATE_UINT8_ARRAY(hdr_rx, Rcd330VipState, 2),
         VMSTATE_UINT8_ARRAY(hdr_tx, Rcd330VipState, 2),
@@ -3231,15 +3254,40 @@ static const VMStateDescription vmstate_rcd330_vip = {
         VMSTATE_UINT16(rpm, Rcd330VipState),
         VMSTATE_UINT8(fuel_pct, Rcd330VipState),
         VMSTATE_INT8(ext_temp_c, Rcd330VipState),
+        VMSTATE_UINT8(temp_unit_f, Rcd330VipState),
         VMSTATE_UINT8(doors_mask, Rcd330VipState),
+        VMSTATE_UINT8(lights_mask, Rcd330VipState),
         VMSTATE_UINT8(handbrake, Rcd330VipState),
+        VMSTATE_UINT8(aux_connected, Rcd330VipState),
+        VMSTATE_UINT8(ecall_mute_pin, Rcd330VipState),
+        VMSTATE_UINT8(safe_code_locked, Rcd330VipState),
+        VMSTATE_UINT8(delivery_mode, Rcd330VipState),
+        VMSTATE_UINT32(odometer_km, Rcd330VipState),
+        VMSTATE_UINT8(can_lang_valid, Rcd330VipState),
+        VMSTATE_UINT8(can_lang_code, Rcd330VipState),
+        VMSTATE_UINT8(platform, Rcd330VipState),
+        VMSTATE_UINT8(brand, Rcd330VipState),
+        VMSTATE_UINT8(vehicle, Rcd330VipState),
+        VMSTATE_UINT8(can_speed, Rcd330VipState),
+        VMSTATE_BUFFER_UNSAFE_INFO_TEST(part_num, Rcd330VipState, NULL, 3,
+                                        vmstate_info_buffer, 12),
         VMSTATE_UINT8_ARRAY(coding, Rcd330VipState, 25),
         VMSTATE_UINT8(coding_len, Rcd330VipState),
+        VMSTATE_UINT8(speakers, Rcd330VipState),
+        VMSTATE_UINT8(eng_mode, Rcd330VipState),
+        VMSTATE_UINT8_ARRAY(ops_sensors, Rcd330VipState, 4),
+        VMSTATE_UINT16(fm_freq, Rcd330VipState),
+        VMSTATE_BUFFER_UNSAFE_INFO_TEST(rds_ps, Rcd330VipState, NULL, 3,
+                                        vmstate_info_buffer, 9),
         VMSTATE_UINT8_ARRAY(mmio_tx_buf, Rcd330VipState, IPCL_MAX_FRAME),
         VMSTATE_UINT16(mmio_tx_len, Rcd330VipState),
         VMSTATE_UINT8_ARRAY(mmio_rx_buf, Rcd330VipState, IPCL_MAX_FRAME),
         VMSTATE_UINT16(mmio_rx_len, Rcd330VipState),
         VMSTATE_UINT16(mmio_rx_pos, Rcd330VipState),
+        VMSTATE_UINT32_ARRAY(key_q, Rcd330VipState, 64),
+        VMSTATE_INT32(key_head, Rcd330VipState),
+        VMSTATE_INT32(key_tail, Rcd330VipState),
+        VMSTATE_INT32(key_count, Rcd330VipState),
         VMSTATE_BOOL(bridge_srq_low, Rcd330VipState),
         VMSTATE_STRUCT_ARRAY(bridge_tx_q, Rcd330VipState, VIP_QUEUE_CAP, 1,
                              vmstate_ipcl_frame, IpclFrame),
@@ -3247,6 +3295,12 @@ static const VMStateDescription vmstate_rcd330_vip = {
         VMSTATE_INT32(bridge_tx_tail, Rcd330VipState),
         VMSTATE_INT32(bridge_tx_count, Rcd330VipState),
         VMSTATE_UINT8(bridge_swc_cnt, Rcd330VipState),
+        VMSTATE_UINT8(bridge_boot_phase, Rcd330VipState),
+        VMSTATE_BOOL(bridge_mqb_restarted, Rcd330VipState),
+        VMSTATE_BOOL(bridge_ops_active, Rcd330VipState),
+        VMSTATE_UINT8(bridge_popup_mode, Rcd330VipState),
+        VMSTATE_UINT8(bridge_ops_ack_pending, Rcd330VipState),
+        VMSTATE_UINT8_ARRAY(bridge_ops_dist, Rcd330VipState, 4),
         VMSTATE_UINT8(can_time_year, Rcd330VipState),
         VMSTATE_UINT8(can_time_month, Rcd330VipState),
         VMSTATE_UINT8(can_time_day, Rcd330VipState),

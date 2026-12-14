@@ -12,6 +12,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/i2c/i2c.h"
+#include "migration/vmstate.h"
 #include "qemu/module.h"
 #include "ui/input.h"
 
@@ -353,6 +354,32 @@ static void atmel_mxt_reset_exit(Object *obj, ResetType type)
     qemu_irq_raise(s->irq);
 }
 
+static int atmel_mxt_post_load(void *opaque, int version_id)
+{
+    AtmelMxtState *s = ATMEL_MXT(opaque);
+    qemu_set_irq(s->irq, s->mem[MXT_T44_ADDR] ? 0 : 1);
+    return 0;
+}
+
+static const VMStateDescription vmstate_atmel_mxt = {
+    .name = TYPE_ATMEL_MXT,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = atmel_mxt_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_I2C_SLAVE(parent_obj, AtmelMxtState),
+        VMSTATE_UINT8_ARRAY(mem, AtmelMxtState, MXT_MEM_SIZE),
+        VMSTATE_UINT16(reg_addr, AtmelMxtState),
+        VMSTATE_UINT8(addr_bytes, AtmelMxtState),
+        VMSTATE_INT32(cur_x, AtmelMxtState),
+        VMSTATE_INT32(cur_y, AtmelMxtState),
+        VMSTATE_BOOL(touching, AtmelMxtState),
+        VMSTATE_BOOL(prev_touching, AtmelMxtState),
+        VMSTATE_BOOL(dirty, AtmelMxtState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void atmel_mxt_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -360,6 +387,7 @@ static void atmel_mxt_class_init(ObjectClass *klass, const void *data)
     I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
 
     dc->realize = atmel_mxt_realize;
+    dc->vmsd = &vmstate_atmel_mxt;
     rc->phases.hold = atmel_mxt_reset_hold;
     rc->phases.exit = atmel_mxt_reset_exit;
     k->event = atmel_mxt_event;

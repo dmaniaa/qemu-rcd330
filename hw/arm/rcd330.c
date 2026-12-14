@@ -20,6 +20,7 @@
 #include "hw/misc/unimp.h"
 #include "hw/sd/sd.h"
 #include "hw/ssi/ssi.h"
+#include "migration/vmstate.h"
 #include "system/blockdev.h"
 #include "system/system.h"
 #include "qemu/error-report.h"
@@ -178,12 +179,26 @@ static void adv7182_stub_reset(DeviceState *dev)
     s->have_reg = false;
 }
 
+static const VMStateDescription vmstate_adv7182 = {
+    .name = TYPE_ADV7182_STUB,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_I2C_SLAVE(parent_obj, Adv7182StubState),
+        VMSTATE_UINT8_ARRAY(regs, Adv7182StubState, 256),
+        VMSTATE_UINT8(reg_ptr, Adv7182StubState),
+        VMSTATE_BOOL(have_reg, Adv7182StubState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void adv7182_stub_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, adv7182_stub_reset);
+    dc->vmsd = &vmstate_adv7182;
     k->event = adv7182_stub_event;
     k->recv = adv7182_stub_rx;
     k->send = adv7182_stub_tx;
