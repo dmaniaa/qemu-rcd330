@@ -54,8 +54,8 @@ static const char *imx_gpt_reg_name(uint32_t reg)
 
 static const VMStateDescription vmstate_imx_timer_gpt = {
     .name = TYPE_IMX_GPT,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(cr, IMXGPTState),
         VMSTATE_UINT32(pr, IMXGPTState),
@@ -70,6 +70,8 @@ static const VMStateDescription vmstate_imx_timer_gpt = {
         VMSTATE_UINT32(next_timeout, IMXGPTState),
         VMSTATE_UINT32(next_int, IMXGPTState),
         VMSTATE_UINT32(freq, IMXGPTState),
+        VMSTATE_INT64(frr_base_ns, IMXGPTState),
+        VMSTATE_UINT32(frr_base_cnt, IMXGPTState),
         VMSTATE_PTIMER(timer, IMXGPTState),
         VMSTATE_END_OF_LIST()
     }

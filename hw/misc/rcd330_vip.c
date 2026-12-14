@@ -3186,6 +3186,18 @@ static int vip_post_load(void *opaque, int version_id)
     if (s->coding_len > sizeof(s->coding)) {
         s->coding_len = sizeof(s->coding);
     }
+    if (s->mqb_bap.outbox_head >= MQB_BAP_OUTBOX_CAP) {
+        s->mqb_bap.outbox_head = 0;
+    }
+    if (s->mqb_bap.outbox_count > MQB_BAP_OUTBOX_CAP) {
+        s->mqb_bap.outbox_count = 0;
+    }
+    if (s->mqb_bap.prop_count > MQB_BAP_MAX_PROPS) {
+        s->mqb_bap.prop_count = 0;
+    }
+    if (s->mqb_bap.rx_rr >= MQB_BAP_RX_SLOTS) {
+        s->mqb_bap.rx_rr = 0;
+    }
     s->part_num[sizeof(s->part_num) - 1] = '\0';
     s->rds_ps[sizeof(s->rds_ps) - 1] = '\0';
     s->cmd_len = 0;
@@ -3198,8 +3210,108 @@ static int vip_post_load(void *opaque, int version_id)
     s->bridge_eol_count = 0;
     qemu_set_irq(s->srq_irq, s->srq_low ? 0 : 1);
     qemu_set_irq(s->rev_gpio_irq, s->rev_gear ? 0 : 1);
+    qemu_set_irq(s->knob_a_irq, s->knob_a_level ? 1 : 0);
+    qemu_set_irq(s->knob_b_irq, 0);
+    if (s->bridge_enabled && s->bridge_srq_low) {
+        vip_bridge_start_data(s);
+    }
     return 0;
 }
+
+static const VMStateDescription vmstate_mqb_bap_can_frame = {
+    .name = TYPE_RCD330_VIP "/mqb-bap-can-frame",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(can_id, MqbBapCanFrame),
+        VMSTATE_UINT8(dlc, MqbBapCanFrame),
+        VMSTATE_UINT8_ARRAY(data, MqbBapCanFrame, 8),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mqb_bap_prop_entry = {
+    .name = TYPE_RCD330_VIP "/mqb-bap-prop-entry",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(lsg, MqbBapPropEntry),
+        VMSTATE_UINT8(fct, MqbBapPropEntry),
+        VMSTATE_UINT8(len, MqbBapPropEntry),
+        VMSTATE_UINT8_ARRAY(data, MqbBapPropEntry, MQB_BAP_MAX_PROP_LEN),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mqb_bap_rx_slot = {
+    .name = TYPE_RCD330_VIP "/mqb-bap-rx-slot",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(active, MqbBapRxSlot),
+        VMSTATE_UINT8(lsg, MqbBapRxSlot),
+        VMSTATE_UINT8(ch, MqbBapRxSlot),
+        VMSTATE_UINT8(op, MqbBapRxSlot),
+        VMSTATE_UINT8(fct, MqbBapRxSlot),
+        VMSTATE_UINT8(next_seq, MqbBapRxSlot),
+        VMSTATE_UINT16(expected_len, MqbBapRxSlot),
+        VMSTATE_UINT16(received, MqbBapRxSlot),
+        VMSTATE_UINT8_ARRAY(buf, MqbBapRxSlot, MQB_BAP_MAX_PROP_LEN),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mqb_bap_trip_bank = {
+    .name = TYPE_RCD330_VIP "/mqb-bap-trip-bank",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(dist_km10, MqbBapTripBank),
+        VMSTATE_UINT32(time_min, MqbBapTripBank),
+        VMSTATE_UINT16(avg_spd_kmh10, MqbBapTripBank),
+        VMSTATE_UINT16(avg_cons_10, MqbBapTripBank),
+        VMSTATE_UINT32(frac_m, MqbBapTripBank),
+        VMSTATE_UINT32(frac_ms, MqbBapTripBank),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mqb_bap = {
+    .name = TYPE_RCD330_VIP "/mqb-bap",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(outbox, MqbBapState, MQB_BAP_OUTBOX_CAP, 1,
+                             vmstate_mqb_bap_can_frame, MqbBapCanFrame),
+        VMSTATE_UINT16(outbox_head, MqbBapState),
+        VMSTATE_UINT16(outbox_count, MqbBapState),
+        VMSTATE_STRUCT_ARRAY(props, MqbBapState, MQB_BAP_MAX_PROPS, 1,
+                             vmstate_mqb_bap_prop_entry, MqbBapPropEntry),
+        VMSTATE_UINT16(prop_count, MqbBapState),
+        VMSTATE_STRUCT_ARRAY(rx_slots, MqbBapState, MQB_BAP_RX_SLOTS, 1,
+                             vmstate_mqb_bap_rx_slot, MqbBapRxSlot),
+        VMSTATE_UINT8(rx_rr, MqbBapState),
+        VMSTATE_UINT16(range_km, MqbBapState),
+        VMSTATE_UINT32(range_m_used, MqbBapState),
+        VMSTATE_STRUCT_ARRAY(trips, MqbBapState, 3, 1,
+                             vmstate_mqb_bap_trip_bank, MqbBapTripBank),
+        VMSTATE_BOOL(live_drive, MqbBapState),
+        VMSTATE_UINT8(live_tick_div, MqbBapState),
+        VMSTATE_INT8(ext_temp_c, MqbBapState),
+        VMSTATE_UINT8(temp_unit_f, MqbBapState),
+        VMSTATE_UINT8(warn_preset, MqbBapState),
+        VMSTATE_UINT8(ss_state, MqbBapState),
+        VMSTATE_UINT8(ss_reason, MqbBapState),
+        VMSTATE_UINT8(tpms_status, MqbBapState),
+        VMSTATE_UINT8(clk_year_2k, MqbBapState),
+        VMSTATE_UINT8(clk_month, MqbBapState),
+        VMSTATE_UINT8(clk_day, MqbBapState),
+        VMSTATE_UINT8(clk_hour, MqbBapState),
+        VMSTATE_UINT8(clk_min, MqbBapState),
+        VMSTATE_UINT8(clk_sec, MqbBapState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_ipcl_frame = {
     .name = TYPE_RCD330_VIP "/ipcl-frame",
@@ -3214,8 +3326,8 @@ static const VMStateDescription vmstate_ipcl_frame = {
 
 static const VMStateDescription vmstate_rcd330_vip = {
     .name = TYPE_RCD330_VIP,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .post_load = vip_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_SSI_PERIPHERAL(parent_obj, Rcd330VipState),
@@ -3279,6 +3391,8 @@ static const VMStateDescription vmstate_rcd330_vip = {
         VMSTATE_UINT16(fm_freq, Rcd330VipState),
         VMSTATE_BUFFER_UNSAFE_INFO_TEST(rds_ps, Rcd330VipState, NULL, 3,
                                         vmstate_info_buffer, 9),
+        VMSTATE_BOOL(tuner_trace, Rcd330VipState),
+        VMSTATE_BOOL(car_trace, Rcd330VipState),
         VMSTATE_UINT8_ARRAY(mmio_tx_buf, Rcd330VipState, IPCL_MAX_FRAME),
         VMSTATE_UINT16(mmio_tx_len, Rcd330VipState),
         VMSTATE_UINT8_ARRAY(mmio_rx_buf, Rcd330VipState, IPCL_MAX_FRAME),
@@ -3294,6 +3408,7 @@ static const VMStateDescription vmstate_rcd330_vip = {
         VMSTATE_INT32(bridge_tx_head, Rcd330VipState),
         VMSTATE_INT32(bridge_tx_tail, Rcd330VipState),
         VMSTATE_INT32(bridge_tx_count, Rcd330VipState),
+        VMSTATE_STRUCT(mqb_bap, Rcd330VipState, 1, vmstate_mqb_bap, MqbBapState),
         VMSTATE_UINT8(bridge_swc_cnt, Rcd330VipState),
         VMSTATE_UINT8(bridge_boot_phase, Rcd330VipState),
         VMSTATE_BOOL(bridge_mqb_restarted, Rcd330VipState),
