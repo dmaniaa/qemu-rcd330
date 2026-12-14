@@ -389,7 +389,6 @@ static void imx_serial_write(void *opaque, hwaddr offset,
 static int imx_can_receive(void *opaque)
 {
     IMXSerialState *s = opaque;
-
     uint32_t nfree;
 
     if (!(s->ucr2 & UCR2_RXEN)) {
