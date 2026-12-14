@@ -390,7 +390,20 @@ static int imx_can_receive(void *opaque)
 {
     IMXSerialState *s = opaque;
 
-    return s->ucr2 & UCR2_RXEN ? fifo32_num_free(&s->rx_fifo) : 0;
+    uint32_t nfree;
+
+    if (!(s->ucr2 & UCR2_RXEN)) {
+        return 0;
+    }
+    /*
+     * Never fill the 32nd slot: imx_serial_rx_fifo_push() marks the character
+     * stored there with URXD_ERR | URXD_OVRRUN, and Linux then reports it as
+     * an overrun (the shell shows '?'). Real hardware receives one character
+     * per bit time, so the guest drains the FIFO long before that; here a
+     * whole pasted line arrives at once.
+     */
+    nfree = fifo32_num_free(&s->rx_fifo);
+    return nfree > 1 ? nfree - 1 : 0;
 }
 
 static void imx_put_data(void *opaque, uint32_t value)
