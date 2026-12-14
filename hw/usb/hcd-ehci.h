@@ -255,6 +255,8 @@ struct EHCIState {
     MemoryRegion mem_ports;
     int companion_count;
     bool companion_enable;
+    /* ChipIdea/TDI controllers (i.MX): port speed in PORTSC[27:26] (PSPD) */
+    bool portsc_pspd;
     uint16_t capsbase;
     uint16_t opregbase;
     uint16_t portscbase;

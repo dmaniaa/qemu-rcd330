@@ -779,6 +779,9 @@ static void ehci_detach(USBPort *port)
     ehci_queues_rip_device(s, port->dev, 1);
 
     *portsc &= ~(PORTSC_CONNECT | PORTSC_PED | PORTSC_SUSPEND);
+    if (s->portsc_pspd) {
+        *portsc &= ~(3u << 26);
+    }
     *portsc |= PORTSC_CSC;
 
     ehci_raise_irq(s, USBSTS_PCD);
@@ -1048,6 +1051,21 @@ static void ehci_port_write(void *ptr, hwaddr addr,
         if (dev && dev->attached && (dev->speedmask & USB_SPEED_MASK_HIGH)) {
             val |= PORTSC_PED;
         }
+
+        /*
+         * ChipIdea/TDI: report the attached device's speed in PSPD
+         * (0 full, 1 low, 2 high), as the real controller does after reset.
+         */
+        if (s->portsc_pspd) {
+            *portsc &= ~(3u << 26);
+            if (dev && dev->attached) {
+                if (dev->speedmask & USB_SPEED_MASK_HIGH) {
+                    *portsc |= 2u << 26;
+                } else if (dev->speed == USB_SPEED_LOW) {
+                    *portsc |= 1u << 26;
+                }
+            }
+        }
     }
 
     if ((val & PORTSC_SUSPEND) && !(*portsc & PORTSC_SUSPEND)) {
@@ -1112,6 +1130,10 @@ static void ehci_opreg_write(void *ptr, hwaddr addr,
         break;
 
     case USBSTS:
+        /* ChipIdea: bit 7 (SRI, SOF received) is write-1-to-clear too */
+        if (s->portsc_pspd && (val & (1u << 7))) {
+            s->usbsts &= ~(1u << 7);
+        }
         /* bits 6 through 31 are RO */
         val &= USBSTS_RO_MASK;
         /* bits 0 through 5 are R/WC */
@@ -2333,6 +2355,15 @@ static void ehci_update_frindex(EHCIState *ehci, int uframes)
     }
 
     ehci->frindex = (ehci->frindex + uframes) % 0x4000;
+
+    /*
+     * ChipIdea: SRI (USBSTS bit 7) is set at every start of (micro)frame.
+     * The i.MX6 Linux 3.0 host driver clears it and busy-waits for it once a
+     * high-speed device is on the root port (HOSTDISCONDETECT workaround).
+     */
+    if (ehci->portsc_pspd && uframes > 0) {
+        ehci->usbsts |= 1u << 7;
+    }
 }
 
 static void ehci_work_bh(void *opaque)
