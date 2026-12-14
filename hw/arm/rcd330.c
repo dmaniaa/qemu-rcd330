@@ -427,8 +427,9 @@ static void rcd330_machine_class_init(ObjectClass *oc, const void *data)
 
     mc->desc = "VW RCD 330 Headunit (i.MX6 Eagle Board)";
     mc->init = rcd330_init;
-    mc->max_cpus = FSL_IMX6_NUM_CPUS;
-    mc->default_cpus = FSL_IMX6_NUM_CPUS;
+    /* i.MX6DL (digprog 0x00610000) is dual-core Cortex-A9 */
+    mc->max_cpus = 2;
+    mc->default_cpus = 1;
     mc->ignore_memory_transaction_failures = true;
     mc->default_ram_size = 512 * MiB;
     mc->default_ram_id = "rcd330.ram";
