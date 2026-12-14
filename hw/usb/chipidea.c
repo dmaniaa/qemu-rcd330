@@ -95,8 +95,11 @@ static void chipidea_init(Object *obj)
     ChipideaState *ci = CHIPIDEA(obj);
     int i;
 
-    /* Linux's TDI/ARC EHCI driver reads the device speed from PORTSC[27:26] */
-    ehci->portsc_pspd = true;
+    /*
+     * TDI/ARC extensions: Linux reads the device speed from PORTSC[27:26],
+     * and the i.MX6 vendor kernels wait for USBSTS.SRI after a port reset.
+     */
+    ehci->tdi_quirks = true;
 
     for (i = 0; i < ARRAY_SIZE(ci->iomem); i++) {
         const struct {

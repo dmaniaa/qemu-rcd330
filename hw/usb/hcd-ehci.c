@@ -779,8 +779,8 @@ static void ehci_detach(USBPort *port)
     ehci_queues_rip_device(s, port->dev, 1);
 
     *portsc &= ~(PORTSC_CONNECT | PORTSC_PED | PORTSC_SUSPEND);
-    if (s->portsc_pspd) {
-        *portsc &= ~(3u << 26);
+    if (s->tdi_quirks) {
+        *portsc &= ~PORTSC_PSPD_MASK;
     }
     *portsc |= PORTSC_CSC;
 
@@ -1056,15 +1056,18 @@ static void ehci_port_write(void *ptr, hwaddr addr,
          * ChipIdea/TDI: report the attached device's speed in PSPD
          * (0 full, 1 low, 2 high), as the real controller does after reset.
          */
-        if (s->portsc_pspd) {
-            *portsc &= ~(3u << 26);
+        if (s->tdi_quirks) {
+            uint32_t pspd = 0;
+
             if (dev && dev->attached) {
                 if (dev->speedmask & USB_SPEED_MASK_HIGH) {
-                    *portsc |= 2u << 26;
+                    pspd = 2;
                 } else if (dev->speed == USB_SPEED_LOW) {
-                    *portsc |= 1u << 26;
+                    pspd = 1;
                 }
             }
+            *portsc &= ~PORTSC_PSPD_MASK;
+            *portsc |= pspd << PORTSC_PSPD_SH;
         }
     }
 
@@ -1130,9 +1133,23 @@ static void ehci_opreg_write(void *ptr, hwaddr addr,
         break;
 
     case USBSTS:
-        /* ChipIdea: bit 7 (SRI, SOF received) is write-1-to-clear too */
-        if (s->portsc_pspd && (val & (1u << 7))) {
-            s->usbsts &= ~(1u << 7);
+        /*
+         * ChipIdea/TDI: SRI (SOF received) is write-1-to-clear too. Guests
+         * clear it and then poll until the next frame sets it again, so make
+         * sure the frame timer runs soon even if both schedules are idle
+         * (it is otherwise stopped, or stretched by async_stepdown).
+         */
+        if (s->tdi_quirks && (val & USBSTS_SRI)) {
+            s->usbsts &= ~USBSTS_SRI;
+            if (ehci_enabled(s)) {
+                s->async_stepdown = 0;
+                if (!timer_pending(s->frame_timer) &&
+                    s->pstate == EST_INACTIVE) {
+                    SET_LAST_RUN_CLOCK(s);
+                }
+                timer_mod_anticipate(s->frame_timer,
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FRAME_TIMER_NS);
+            }
         }
         /* bits 6 through 31 are RO */
         val &= USBSTS_RO_MASK;
@@ -2357,12 +2374,12 @@ static void ehci_update_frindex(EHCIState *ehci, int uframes)
     ehci->frindex = (ehci->frindex + uframes) % 0x4000;
 
     /*
-     * ChipIdea: SRI (USBSTS bit 7) is set at every start of (micro)frame.
-     * The i.MX6 Linux 3.0 host driver clears it and busy-waits for it once a
-     * high-speed device is on the root port (HOSTDISCONDETECT workaround).
+     * ChipIdea/TDI: SRI is set at every start of (micro)frame. The i.MX6
+     * Linux 3.0 host driver clears it and busy-waits for it after resetting
+     * a high-speed device (HOSTDISCONDETECT workaround).
      */
-    if (ehci->portsc_pspd && uframes > 0) {
-        ehci->usbsts |= 1u << 7;
+    if (ehci->tdi_quirks && uframes > 0) {
+        ehci->usbsts |= USBSTS_SRI;
     }
 }
 
@@ -2446,6 +2463,12 @@ static void ehci_work_bh(void *opaque)
     }
 
     if (ehci_enabled(ehci) && (ehci->usbintr & USBSTS_FLR)) {
+        need_timer++;
+    }
+
+    /* Keep frames running while the guest waits for SRI (see USBSTS write) */
+    if (ehci->tdi_quirks && ehci_enabled(ehci) &&
+        !(ehci->usbsts & USBSTS_SRI)) {
         need_timer++;
     }
 

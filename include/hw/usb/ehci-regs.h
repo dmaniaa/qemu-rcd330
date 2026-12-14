@@ -32,6 +32,7 @@
 #define USBSTS_FLR       (1 << 3)      // Frame List Rollover
 #define USBSTS_HSE       (1 << 4)      // Host System Error
 #define USBSTS_IAA       (1 << 5)      // Interrupt on Async Advance
+#define USBSTS_SRI       (1 << 7)      /* SOF Received (ChipIdea/TDI) */
 #define USBSTS_HALT      (1 << 12)     // HC Halted
 #define USBSTS_REC       (1 << 13)     // Reclamation
 #define USBSTS_PSS       (1 << 14)     // Periodic Schedule Status
@@ -58,6 +59,8 @@
  */
 #define PORTSC_RO_MASK       0x007001c0
 #define PORTSC_RWC_MASK      0x0000002a
+#define PORTSC_PSPD_MASK     (3 << 26)    /* Port Speed (ChipIdea/TDI) */
+#define PORTSC_PSPD_SH       26           /* Port Speed Shift */
 #define PORTSC_WKOC_E        (1 << 22)    // Wake on Over Current Enable
 #define PORTSC_WKDS_E        (1 << 21)    // Wake on Disconnect Enable
 #define PORTSC_WKCN_E        (1 << 20)    // Wake on Connect Enable
