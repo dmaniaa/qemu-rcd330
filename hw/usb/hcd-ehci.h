@@ -255,6 +255,11 @@ struct EHCIState {
     MemoryRegion mem_ports;
     int companion_count;
     bool companion_enable;
+    /*
+     * ChipIdea/TDI controllers (i.MX): port speed in PORTSC[27:26] (PSPD)
+     * and USBSTS.SRI (SOF received, write-1-to-clear) set every frame
+     */
+    bool tdi_quirks;
     uint16_t capsbase;
     uint16_t opregbase;
     uint16_t portscbase;
