@@ -11,6 +11,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/misc/rcd330_vip_bridge.h"
 #include "qom/object.h"
+#include "qemu/timer.h"
 
 #define TYPE_RH850_F1L_CSIH_DMAC "rh850-f1l-csih-dmac"
 OBJECT_DECLARE_SIMPLE_TYPE(RH850F1LCsihDmacState, RH850_F1L_CSIH_DMAC)
@@ -61,6 +62,11 @@ struct RH850F1LCsihDmacState {
 
     uint8_t rx_buf[sizeof(VipBridgeHdr) + VIP_BRIDGE_MAX_PAYLOAD];
     size_t  rx_len;
+    /* Hold short CAN bursts without blocking SPI on the shared socket. */
+    uint8_t pending_can[320][5 + 8];
+    unsigned pending_head;
+    unsigned pending_count;
+    QEMUTimer can_retry;
     bool    last_srq_level;
     bool    last_rev_level;
 };

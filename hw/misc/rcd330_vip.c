@@ -180,6 +180,7 @@ struct Rcd330VipState {
     bool bridge_enabled;
     bool bridge_srq_low;
     bool bridge_tx_inflight;
+    bool bridge_ready;
     VipBridgeState bridge_state;
     QEMUTimer *bridge_timer;
     QEMUTimer *bridge_can_timer;
@@ -352,7 +353,7 @@ static void vip_bridge_send_raw(Rcd330VipState *s, uint8_t type, uint8_t flags,
     uint8_t frame[sizeof(VipBridgeHdr) + VIP_BRIDGE_MAX_PAYLOAD];
     VipBridgeHdr hdr;
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr) ||
         len > VIP_BRIDGE_MAX_PAYLOAD) {
         return;
     }
@@ -374,7 +375,7 @@ static void vip_bridge_send_can_rx(Rcd330VipState *s, uint32_t can_id,
 {
     uint8_t pkt[5 + 8];
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr)) {
         return;
     }
     if (dlc > 8) {
@@ -392,7 +393,7 @@ static void vip_bridge_send_adc(Rcd330VipState *s, uint8_t ch, uint16_t counts)
 {
     uint8_t pkt[3];
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr)) {
         return;
     }
     pkt[0] = ch;
@@ -405,7 +406,7 @@ static void vip_bridge_send_gpio_in(Rcd330VipState *s, uint8_t group,
 {
     uint8_t pkt[3] = { group, bit, level ? 1 : 0 };
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr)) {
         return;
     }
     vip_bridge_send_raw(s, VIP_BRIDGE_GPIO_IN, 0, pkt, sizeof(pkt));
@@ -415,7 +416,7 @@ static void vip_bridge_send_vol_step(Rcd330VipState *s, int8_t steps)
 {
     uint8_t pkt = (uint8_t)steps;
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr) ||
         steps == 0) {
         return;
     }
@@ -427,7 +428,7 @@ static void vip_bridge_send_uart_rx(Rcd330VipState *s, uint8_t ch,
 {
     uint8_t pkt[1 + 128];
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr) ||
         !data || len == 0 || len > 128) {
         return;
     }
@@ -465,7 +466,7 @@ static void vip_bridge_eol_timer_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr) ||
         s->bridge_eol_count <= 0) {
         return;
     }
@@ -473,7 +474,7 @@ static void vip_bridge_eol_timer_cb(void *opaque)
     s->bridge_eol_head = (s->bridge_eol_head + 1) % EOL_QUEUE_CAP;
     s->bridge_eol_count--;
     vip_bridge_emit_eol_now(s, &e);
-    if (s->bridge_eol_count > 0 && s->bridge_eol_timer) {
+    if (s->bridge_eol_timer) {
         timer_mod(s->bridge_eol_timer,
                   qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 150);
     }
@@ -501,7 +502,7 @@ static void vip_bridge_send_eol(Rcd330VipState *s, uint8_t group, uint8_t sub,
     s->bridge_eol_count++;
 
     if (s->bridge_eol_timer && !timer_pending(s->bridge_eol_timer) &&
-        qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+        qemu_chr_fe_backend_open(&s->bridge_chr)) {
         /* Drain first frame immediately if idle, spacing subsequent frames 150 ms */
         EolFrame first = s->bridge_eol_q[s->bridge_eol_head];
         s->bridge_eol_head = (s->bridge_eol_head + 1) % EOL_QUEUE_CAP;
@@ -517,7 +518,7 @@ static void vip_bridge_send_tuner_set(Rcd330VipState *s)
     /* Payload: LE u16 freq, u8 band, u8 signal_lvl, char rds_ps[8] */
     uint8_t pkt[12];
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr)) {
         return;
     }
     memset(pkt, ' ', sizeof(pkt));
@@ -918,7 +919,7 @@ static void vip_bridge_send_can_swc(Rcd330VipState *s, uint8_t code)
 static void vip_bridge_swc_timer_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
-    if (s->bridge_enabled && qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+    if (s->bridge_enabled && qemu_chr_fe_backend_open(&s->bridge_chr)) {
         vip_bridge_send_can_swc(s, 0x00);
     }
 }
@@ -1108,7 +1109,7 @@ static void vip_bridge_bap_arm(Rcd330VipState *s)
 static void vip_bridge_bap_timer_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr) ||
         s->platform != 2) {
         return;
     }
@@ -1134,7 +1135,7 @@ static void vip_bridge_can_timer_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr)) {
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr)) {
         return;
     }
     /* Periodic CAN keepalive keeps RH850 NMH / CL_15, exterior temp, doors/rev,
@@ -1163,6 +1164,9 @@ static void vip_bridge_can_timer_cb(void *opaque)
             vip_bridge_send_gpio_in(s, 0, 6, true);
         }
         s->bridge_boot_phase = 3;
+    } else if (s->bridge_boot_phase == 3 && !s->bridge_ready) {
+        /* Keep waking the MCU while waiting for the first IPCL handshake. */
+        vip_bridge_send_can_ign(s);
     } else if (s->bridge_boot_phase == 3) {
         vip_bridge_send_can_ign(s);
         vip_bridge_send_can_gw_list(s);
@@ -1176,7 +1180,7 @@ static void vip_bridge_can_timer_cb(void *opaque)
         vip_bridge_send_can_ign(s);
         vip_bridge_send_can_gw_list(s);
         if (s->platform == 2) {
-            if (s->bridge_eol_count > 0) {
+            if (s->bridge_eol_count > 0 || timer_pending(s->bridge_eol_timer)) {
                 /* Wait for 0B3D[0..63] EOL frames to land before ClearDTC */
                 timer_mod(s->bridge_can_timer,
                           qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 200);
@@ -1247,9 +1251,8 @@ static void vip_bridge_can_timer_cb(void *opaque)
         s->bridge_boot_phase = 7;
     } else {
         /* Steady-state 500 ms CAN refresh (0x65d/0x6b2 TIME stays on-change-only) */
-        if (s->bridge_boot_phase == 7 && s->startup_synced) {
-            s->bridge_boot_phase = 8;
-        } else if (s->bridge_boot_phase == 8) {
+        if ((s->bridge_boot_phase == 7 && s->startup_synced) ||
+            s->bridge_boot_phase == 8) {
             vip_bridge_push_coding(s, false);
             s->bridge_boot_phase = 9;
         } else if (s->bridge_boot_phase == 9) {
@@ -1318,14 +1321,22 @@ static void vip_bridge_arm_watchdog(Rcd330VipState *s)
     }
 }
 
+static const uint8_t ipcl_ack[] = { 0x00, 0x05, 0x01, 0x23, 0x48 };
+
+static void vip_bridge_start_data(Rcd330VipState *s);
+
 static void vip_bridge_watchdog_cb(void *opaque)
 {
     Rcd330VipState *s = RCD330_VIP(opaque);
 
-    if (s->bridge_state == BRIDGE_ST_WAIT_DATA_RESP ||
-        s->bridge_state == BRIDGE_ST_WAIT_ACK_RESP) {
+    if (s->bridge_state != BRIDGE_ST_IDLE) {
+        qemu_log_mask(LOG_GUEST_ERROR, "rcd330-vip: SPI timeout in state %d\n",
+                      s->bridge_state);
         s->bridge_state = BRIDGE_ST_IDLE;
         s->bridge_tx_inflight = false;
+        if (s->bridge_srq_low) {
+            vip_bridge_start_data(s);
+        }
     }
 }
 
@@ -1333,7 +1344,7 @@ static void vip_bridge_start_data(Rcd330VipState *s)
 {
     static const uint8_t zero_hdr[2] = { 0x00, 0x00 };
 
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr) ||
         s->bridge_state != BRIDGE_ST_IDLE) {
         return;
     }
@@ -1356,9 +1367,7 @@ static void vip_bridge_start_data(Rcd330VipState *s)
 
 static void vip_bridge_start_ack(Rcd330VipState *s)
 {
-    static const uint8_t ipcl_ack[5] = { 0x00, 0x05, 0x01, 0x23, 0x48 };
-
-    if (!s->bridge_enabled || !qemu_chr_fe_backend_connected(&s->bridge_chr) ||
+    if (!s->bridge_enabled || !qemu_chr_fe_backend_open(&s->bridge_chr) ||
         s->bridge_state != BRIDGE_ST_WAIT_ACK_SRQ) {
         return;
     }
@@ -1443,7 +1452,9 @@ static void vip_bridge_push_coding(Rcd330VipState *s, bool live)
     if (s->coding_len < 7) {
         return;
     }
-    vip_bridge_send_eol(s, 0x03, 0x0f, s->coding, 7);
+    if (live || s->startup_synced) {
+        vip_bridge_send_eol(s, 0x03, 0x0f, s->coding, 7);
+    }
     vip_bridge_send_can_gw_list(s);
 
     uint8_t c8[3] = {
@@ -1452,7 +1463,6 @@ static void vip_bridge_push_coding(Rcd330VipState *s, bool live)
         (uint8_t)(s->coding[6] & 0x3fu),
     };
     vip_bridge_send_ipcl(s, 0x0e, 0x01, c8, sizeof(c8));
-    (void)live;
 }
 
 static void vip_bridge_push_vrm(Rcd330VipState *s)
@@ -1484,6 +1494,9 @@ static void vip_bridge_push_engmode(Rcd330VipState *s)
     vip_bridge_send_eol(s, 0x03, 0x5b, &em, 1);
 }
 
+static void vip_bridge_snoop_host_tx(Rcd330VipState *s,
+                                     const uint8_t *body, uint16_t body_len);
+
 static void vip_bridge_handle_spi_resp(Rcd330VipState *s,
                                        const uint8_t *payload, uint16_t plen)
 {
@@ -1502,12 +1515,6 @@ static void vip_bridge_handle_spi_resp(Rcd330VipState *s,
             }
             return;
         }
-
-        if (s->bridge_tx_inflight && s->bridge_tx_count > 0) {
-            s->bridge_tx_head = (s->bridge_tx_head + 1) % VIP_QUEUE_CAP;
-            s->bridge_tx_count--;
-        }
-        s->bridge_tx_inflight = false;
 
         if (plen >= 6) {
             uint16_t vlen = ((uint16_t)(payload[0] & 0x0fu) << 8) | payload[1];
@@ -1558,6 +1565,7 @@ static void vip_bridge_handle_spi_resp(Rcd330VipState *s,
         }
 
         s->bridge_state = BRIDGE_ST_WAIT_ACK_SRQ;
+        vip_bridge_arm_watchdog(s);
         if (s->bridge_srq_low) {
             vip_bridge_start_ack(s);
         }
@@ -1565,6 +1573,19 @@ static void vip_bridge_handle_spi_resp(Rcd330VipState *s,
     }
 
     if (s->bridge_state == BRIDGE_ST_WAIT_ACK_RESP) {
+        /* Stock spi_ipcl_communication retries unless all five bytes match. */
+        if (plen == sizeof(ipcl_ack) && !memcmp(payload, ipcl_ack, plen)) {
+            s->bridge_ready = true;
+            if (s->bridge_tx_inflight && s->bridge_tx_count > 0) {
+                const IpclFrame *f = &s->bridge_tx_q[s->bridge_tx_head];
+                if (f->len >= 6 && f->len <= IPCL_MAX_FRAME) {
+                    vip_bridge_snoop_host_tx(s, f->data + 2, f->len - 4);
+                }
+                s->bridge_tx_head = (s->bridge_tx_head + 1) % VIP_QUEUE_CAP;
+                s->bridge_tx_count--;
+            }
+        }
+        s->bridge_tx_inflight = false;
         s->bridge_state = BRIDGE_ST_IDLE;
         if (s->bridge_srq_low) {
             vip_bridge_start_data(s);
@@ -1691,6 +1712,7 @@ static void vip_bridge_event(void *opaque, QEMUChrEvent event)
         s->bridge_state = BRIDGE_ST_IDLE;
         s->bridge_tx_inflight = false;
         s->bridge_srq_low = false;
+        s->bridge_ready = false;
         s->bridge_boot_phase = 0;
         s->bridge_mqb_restarted = false;
         s->bridge_ops_active = false;
@@ -1726,13 +1748,10 @@ static void vip_bridge_snoop_host_tx(Rcd330VipState *s,
                 vip_notify_hex_evt(s, "EVT TUNERCMD ",
                                    body + off + 4, (size_t)(mlen - 4));
             }
-            if (grp == 0x0c && sub == 0x01 && cmd == 0x57 &&
-                !s->startup_synced) {
+            if (grp == 0x01 && sub == 0x03 && cmd == 0x04) {
+                /* pa_host_start_complete (5624 0x14ee8) enables EOL coding.
+                 * The earlier CarIf 0x57 request does not set this flag. */
                 s->startup_synced = true;
-                vip_bridge_push_coding(s, false);
-            } else if (grp == 0x01 && sub == 0x03 && cmd == 0x04) {
-                /* pwr_agent START_COMPLETE sets RH850 PWR_RUN_FLAG bit 1;
-                 * re-sync boot coding/adaptations on the next tick. */
                 if (s->bridge_boot_phase >= 7) {
                     s->bridge_boot_phase = 8;
                 }
@@ -1741,8 +1760,8 @@ static void vip_bridge_snoop_host_tx(Rcd330VipState *s,
                  * Status on the simulated PDC CAN bus so RH850 emits Ack. */
                 s->bridge_ops_ack_pending = 1;
                 if (s->bridge_can_timer && s->bridge_boot_phase >= 10) {
-                    timer_mod(s->bridge_can_timer,
-                              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 250);
+                    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+                    timer_mod_anticipate(s->bridge_can_timer, now + 250);
                 }
             }
         }
@@ -1813,9 +1832,6 @@ static uint32_t vip_ssi_transfer(SSIPeripheral *dev, uint32_t tx)
                 wire[1] = s->hdr_rx[1];
                 memcpy(wire + 2, s->host_rx_buf, flen - 2);
                 vip_bridge_enqueue_tx(s, wire, flen);
-                if (host_rem >= 2) {
-                    vip_bridge_snoop_host_tx(s, s->host_rx_buf, host_rem - 2);
-                }
             }
             s->phase = SPI_PHASE_HDR;
             s->hdr_idx = 0;
@@ -2074,6 +2090,10 @@ static bool vip_require_bridge(Rcd330VipState *s)
 {
     if (!s->bridge_enabled) {
         vip_notify_host(s, "ERR RH850 bridge not attached\n");
+        return false;
+    }
+    if (!qemu_chr_fe_backend_open(&s->bridge_chr)) {
+        vip_notify_host(s, "ERR RH850 bridge disconnected\n");
         return false;
     }
     return true;
@@ -2935,7 +2955,6 @@ static void vip_mmio_write(void *opaque, hwaddr offset, uint64_t val, unsigned s
                             s->mmio_tx_buf[1];
             if (flen >= 6 && flen <= s->mmio_tx_len) {
                 vip_bridge_enqueue_tx(s, s->mmio_tx_buf, flen);
-                vip_bridge_snoop_host_tx(s, s->mmio_tx_buf + 2, flen - 4);
             }
         }
         s->mmio_tx_len = 0;
@@ -3053,6 +3072,7 @@ static void vip_reset_hold(Object *obj, ResetType type)
     }
     mqb_bap_reset(&s->mqb_bap);
     s->bridge_swc_cnt = 0;
+    s->bridge_ready = false;
     s->bridge_boot_phase = 0;
     s->bridge_mqb_restarted = false;
     s->bridge_ops_active = false;
@@ -3061,7 +3081,7 @@ static void vip_reset_hold(Object *obj, ResetType type)
     s->bridge_eol_head = 0;
     s->bridge_eol_tail = 0;
     s->bridge_eol_count = 0;
-    if (s->bridge_enabled && qemu_chr_fe_backend_connected(&s->bridge_chr) &&
+    if (s->bridge_enabled && qemu_chr_fe_backend_open(&s->bridge_chr) &&
         s->bridge_can_timer) {
         timer_mod(s->bridge_can_timer,
                   qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 200);

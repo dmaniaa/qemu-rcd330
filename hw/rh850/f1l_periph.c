@@ -6,6 +6,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "hw/core/irq.h"
 #include "migration/vmstate.h"
 #include "hw/rh850/f1l_periph.h"
@@ -1247,21 +1248,13 @@ static void f1l_rlin0_rx_timer_cb(void *opaque)
     if (s->rlin0_rx_count == 0) {
         return;
     }
-    uint8_t b = s->rlin0_rx_fifo[s->rlin0_rx_head];
-    s->rlin0_rx_head = (uint16_t)((s->rlin0_rx_head + 1u) %
-                                  RH850_F1L_RLIN_RX_FIFO_CAP);
-    s->rlin0_rx_count--;
-
-    /* LURDR @ ch0 + 0x26 (little-endian 16-bit) */
-    s->rlin_regs[0x26] = b;
-    s->rlin_regs[0x27] = 0x00;
+    /* Keep LURDR stable until the stock RX ISR (0x1a77a) reads it.
+     * Retry the interrupt if the guest was not ready for UART input. */
+    s->rlin0_rx_valid = true;
+    s->rlin_regs[0x26] = s->rlin0_rx_fifo[s->rlin0_rx_head];
+    s->rlin_regs[0x27] = 0;
+    timer_mod(s->rlin0_rx_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
     qemu_irq_pulse(s->rlin0_rx_irq);
-
-    if (s->rlin0_rx_count > 0 && s->rlin0_rx_timer) {
-        /* 2 ms per byte gives RH850 task 10 plenty of time to finish 0x25e6a */
-        timer_mod(s->rlin0_rx_timer,
-                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2);
-    }
 }
 
 void rh850_f1l_rlin_inject_rx(DeviceState *dev, uint8_t ch,
@@ -1273,11 +1266,12 @@ void rh850_f1l_rlin_inject_rx(DeviceState *dev, uint8_t ch,
     if (ch != 0 || !data || len == 0) {
         return;
     }
+    if (len > RH850_F1L_RLIN_RX_FIFO_CAP - s->rlin0_rx_count) {
+        warn_report("RH850 RLIN0 FIFO full, rejecting %zu-byte frame", len);
+        return;
+    }
     bool was_empty = (s->rlin0_rx_count == 0);
     for (i = 0; i < len; i++) {
-        if (s->rlin0_rx_count >= RH850_F1L_RLIN_RX_FIFO_CAP) {
-            break;
-        }
         uint16_t tail = (uint16_t)((s->rlin0_rx_head + s->rlin0_rx_count) %
                                    RH850_F1L_RLIN_RX_FIFO_CAP);
         s->rlin0_rx_fifo[tail] = data[i];
@@ -1285,7 +1279,7 @@ void rh850_f1l_rlin_inject_rx(DeviceState *dev, uint8_t ch,
     }
     if (was_empty && s->rlin0_rx_count > 0 && s->rlin0_rx_timer) {
         timer_mod(s->rlin0_rx_timer,
-                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 1);
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
     }
 }
 
@@ -1297,6 +1291,15 @@ static uint64_t f1l_rlin_read(void *opaque, hwaddr addr, unsigned size)
 
     for (i = 0; i < size && addr + i < RH850_F1L_RLIN3_SIZE; i++) {
         val |= (uint32_t)s->rlin_regs[addr + i] << (i * 8);
+    }
+    if (addr <= 0x26 && addr + size > 0x26 && s->rlin0_rx_valid) {
+        s->rlin0_rx_valid = false;
+        s->rlin0_rx_head = (s->rlin0_rx_head + 1) % RH850_F1L_RLIN_RX_FIFO_CAP;
+        if (--s->rlin0_rx_count) {
+            timer_mod(s->rlin0_rx_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2);
+        } else {
+            timer_del(s->rlin0_rx_timer);
+        }
     }
     return val;
 }
@@ -1399,6 +1402,7 @@ static void f1l_periph_reset_hold(Object *obj, ResetType type)
         timer_del(s->rlin0_rx_timer);
     }
     memset(s->rlin0_rx_fifo, 0, sizeof(s->rlin0_rx_fifo));
+    s->rlin0_rx_valid = false;
     s->rlin0_rx_head = 0;
     s->rlin0_rx_count = 0;
 }
@@ -1409,7 +1413,7 @@ static void f1l_periph_realize(DeviceState *dev, Error **errp)
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
     s->riic_bh = qemu_bh_new(f1l_riic_bh, s);
-    s->rlin0_rx_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+    s->rlin0_rx_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                      f1l_rlin0_rx_timer_cb, s);
 
     memory_region_init_io(&s->rscan_mmio, OBJECT(s), &f1l_rscan_ops, s,

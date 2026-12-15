@@ -163,6 +163,7 @@ struct RH850F1LPeriphState {
     uint32_t tauj_regs[RH850_F1L_TAUJ0_SIZE / 4];
     uint32_t wdta_regs[RH850_F1L_WDTA0_SIZE / 4];
     uint8_t rlin_regs[RH850_F1L_RLIN3_SIZE];
+    bool rlin0_rx_valid;
     QEMUTimer *rlin0_rx_timer;
     uint8_t rlin0_rx_fifo[RH850_F1L_RLIN_RX_FIFO_CAP];
     uint16_t rlin0_rx_head;

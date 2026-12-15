@@ -7,6 +7,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
@@ -28,7 +29,7 @@ static void bridge_send(RH850F1LCsihDmacState *s, uint8_t type, uint8_t flags,
     uint8_t frame[sizeof(VipBridgeHdr) + VIP_BRIDGE_MAX_PAYLOAD];
     VipBridgeHdr hdr;
 
-    if (!qemu_chr_fe_backend_connected(&s->chr) ||
+    if (!qemu_chr_fe_backend_open(&s->chr) ||
         len > VIP_BRIDGE_MAX_PAYLOAD) {
         return;
     }
@@ -127,24 +128,38 @@ static void bridge_handle_spi_req(RH850F1LCsihDmacState *s, uint8_t flags,
     bridge_send(s, VIP_BRIDGE_SPI_RESP, 0, miso, burst_len);
 }
 
+static void bridge_drain_can(void *opaque)
+{
+    RH850F1LCsihDmacState *s = opaque;
+    const uint8_t *p = s->pending_can[s->pending_head];
+
+    /* Serialize bursts like a CAN bus. Leave the head queued on FIFO full. */
+    if (rh850_f1l_rscan_inject_frame(s->periph, ldl_le_p(p), p + 5, p[4])) {
+        s->pending_head = (s->pending_head + 1) % ARRAY_SIZE(s->pending_can);
+        s->pending_count--;
+    }
+    if (s->pending_count) {
+        timer_mod(&s->can_retry, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+    }
+}
+
 static void bridge_handle_can_rx(RH850F1LCsihDmacState *s,
                                  const uint8_t *payload, uint16_t len)
 {
-    uint32_t can_id;
-    uint8_t dlc;
+    unsigned tail;
 
-    if (!s->periph || len < 5) {
+    if (!s->periph || len < 5 || payload[4] > 8 || len < 5 + payload[4]) {
         return;
     }
-    can_id = ldl_le_p(payload);
-    dlc = payload[4];
-    if (dlc > 8) {
-        dlc = 8;
-    }
-    if (len < 5 + dlc) {
+    if (s->pending_count == ARRAY_SIZE(s->pending_can)) {
+        warn_report("RH850 CAN backlog full, dropping ID 0x%x", ldl_le_p(payload));
         return;
     }
-    rh850_f1l_rscan_inject_frame(s->periph, can_id, payload + 5, dlc);
+    tail = (s->pending_head + s->pending_count) % ARRAY_SIZE(s->pending_can);
+    memcpy(s->pending_can[tail], payload, 5 + payload[4]);
+    if (++s->pending_count == 1) {
+        timer_mod(&s->can_retry, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+    }
 }
 
 static void bridge_handle_adc_set(RH850F1LCsihDmacState *s,
@@ -283,6 +298,10 @@ static void bridge_chr_event(void *opaque, QEMUChrEvent event)
 {
     RH850F1LCsihDmacState *s = opaque;
 
+    if (event == CHR_EVENT_OPENED || event == CHR_EVENT_CLOSED) {
+        timer_del(&s->can_retry);
+        s->pending_count = 0;
+    }
     if (event == CHR_EVENT_OPENED) {
         uint8_t srq_lvl = s->last_srq_level ? 1 : 0;
         uint8_t rev_lvl = s->last_rev_level ? 1 : 0;
@@ -557,6 +576,8 @@ static void f1l_csih_dmac_reset_hold(Object *obj, ResetType type)
     s->dmactl = 0;
     memset(s->ch, 0, sizeof(s->ch));
     s->rx_len = 0;
+    timer_del(&s->can_retry);
+    s->pending_count = 0;
     s->last_srq_level = true;
     s->last_rev_level = true;
 }
@@ -583,6 +604,7 @@ static void f1l_csih_dmac_realize(DeviceState *dev, Error **errp)
     qdev_init_gpio_in_named(dev, srq_irq_handler, "srq", 1);
     qdev_init_gpio_in_named(dev, rev_irq_handler, "rev", 1);
 
+    timer_init_ms(&s->can_retry, QEMU_CLOCK_VIRTUAL, bridge_drain_can, s);
     qemu_chr_fe_set_handlers(&s->chr, bridge_chr_can_read, bridge_chr_read,
                              bridge_chr_event, NULL, s, NULL, true);
 }
@@ -591,6 +613,8 @@ static int f1l_csih_dmac_post_load(void *opaque, int version_id)
 {
     RH850F1LCsihDmacState *s = opaque;
     s->rx_len = 0;
+    timer_del(&s->can_retry);
+    s->pending_count = 0;
     return 0;
 }
 
