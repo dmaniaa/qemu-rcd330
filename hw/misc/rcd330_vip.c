@@ -311,8 +311,8 @@ static void vip_bridge_enqueue_rx_frame(Rcd330VipState *s,
     vip_pulse_srq(s);
 }
 
-/* Diagnostic-only raw IPCL injector used solely by explicit `RAW` control cmds. */
-static void vip_inject_raw_ipcl(Rcd330VipState *s, uint8_t grp, uint8_t sub,
+/* Queue a host notification for explicit controls missing from the PQ VIP. */
+static void vip_queue_ipcl(Rcd330VipState *s, uint8_t grp, uint8_t sub,
                                 const uint8_t *payload, uint16_t plen)
 {
     uint8_t frame[IPCL_MAX_FRAME];
@@ -600,9 +600,8 @@ static void vip_bridge_push_rvc_coding(Rcd330VipState *s)
 {
     /* MQB RLIN30 EOL [0x01, 0x11] / [0x01, 0x12] (5532 0x49c7e / 8599 0x79ec6):
      * immediately sets/clears MQB coding[19] bit 4 (RVC-Low) in RAM + DataFlash
-     * before UDS ClearDTC restarts BAP PDC. PQ uses coding[3] via 0x03:0x51 +
-     * CAN 0x470 -> P9_3 -> gpio44 directly (0x01:0x11 enters EOL RVC test mode
-     * on PQ). */
+     * before UDS ClearDTC restarts BAP PDC. PQ uses coding[3] via 0x03:0x0F.
+     * Its 0x01:0x11 command opens the camera preview instead. */
     if (!s->bridge_enabled || s->platform != 2) {
         return;
     }
@@ -942,7 +941,7 @@ static void vip_bridge_send_can_bem(Rcd330VipState *s)
      *   0x2e5fa: b3 bit 6 (0x40) = BEM Stage 2 critical shutdown (<= 10.5V)
      *   0x2e5ea: b5 bit 1 (0x02) = BEM Stage 1 low-battery warning (<= 11.5V) */
     uint8_t bem[6] = {
-        0x00, 0x00, 0x00,
+        (uint8_t)((s->batt_dv - 50) * 2), 0x00, 0x00,
         (uint8_t)(s->batt_dv <= 105 ? 0x40u : 0x00u),
         0x00,
         (uint8_t)(s->batt_dv <= 115 ? 0x02u : 0x00u),
@@ -2194,15 +2193,11 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         if (!vip_require_bridge(s)) {
             return;
         }
-        s->rev_gear = (uint8_t)(a ? 1 : 0);
+        bool changed = s->rev_gear != !!a;
+        s->rev_gear = !!a;
         vip_bridge_send_can_bsg(s);
+        qemu_set_irq(s->rev_gpio_irq, !s->rev_gear);
         if (s->platform == 2) {
-            /* MQB RH850 reports reverse via IPCL 0x06:0x08 (0x3DB) rather
-             * than driving P9_3; mirror active-low gpio44 for /opt/camera and
-             * drive BAP PDC FctId 0x15 popup (3=RVC, 1=OPS, 0=OFF).
-             * On PQ, CAN 0x470 drives RH850 P9_3 -> gpio44 directly without
-             * injecting a conflicting BAP PDC popup. */
-            qemu_set_irq(s->rev_gpio_irq, s->rev_gear ? 0 : 1);
             if (vip_is_ops_enabled(s)) {
                 if (s->rev_gear) {
                     vip_bridge_send_can_popup(s, vip_is_rvc_coded(s) ? 3u : 1u);
@@ -2210,6 +2205,11 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
                     vip_bridge_send_can_popup(s, 0u);
                 }
             }
+        } else if (changed && vip_is_rvc_coded(s)) {
+            /* PQ PDC reports OPS only. Mirror the camera status from
+             * 5624 0x2ffae without putting the VIP in EOL preview mode. */
+            uint8_t popup[] = { 0x4b, 2, s->rev_gear ? 3 : 0, s->rev_gear };
+            vip_queue_ipcl(s, 0x0c, 2, popup, sizeof(popup));
         }
         vip_notify_host(s, "OK REV\n");
     } else if (sscanf(line, "SPEED %d", &a) == 1) {
@@ -2307,8 +2307,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         }
         s->batt_dv = (uint16_t)a;
         /* RH850 ADCA0DR00: mV = (counts * 0x58F2) >> 12 */
-        uint16_t counts = (uint16_t)((((uint32_t)s->batt_dv * 100u) << 12) /
-                                     0x58f2u);
+        uint16_t counts = (uint16_t)DIV_ROUND_UP(s->batt_dv * 100u << 12, 0x58f2u);
         vip_bridge_send_adc(s, 0, counts);
         vip_bridge_send_gpio_in(s, 8, 0, s->batt_dv >= 75);
         vip_bridge_send_can_bem(s);
@@ -2462,6 +2461,11 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
         s->ecall_mute_pin = a ? 1 : 0;
         /* Active-low P8_1 (0=muted, 1=unmuted) runs RH850 hardware mute */
         vip_bridge_send_gpio_in(s, 8, 1, s->ecall_mute_pin == 0);
+        if (s->platform == 1) {
+            /* 5624 0x166d6 updates the pin, but 0x11aa6 ignores query 0x19. */
+            uint8_t mute[] = { 0x90, s->ecall_mute_pin };
+            vip_queue_ipcl(s, 8, 2, mute, sizeof(mute));
+        }
         vip_notify_host(s, "OK ECALL\n");
     } else if (sscanf(line, "SAFECODE %d", &a) == 1) {
         if (!vip_require_bridge(s)) {
@@ -2479,12 +2483,9 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
                 vip_bridge_push_mqb_safecode_bypass(s);
             }
         } else {
-            /* PQ35 SAFE/component-protection via CAN 0x651 (b0 bit6+bit0) */
-            uint8_t cp[7] = {
-                (uint8_t)(s->safe_code_locked ? 0x41u : 0x00u),
-                0, 0, 0, 0, 0, 0,
-            };
-            vip_bridge_send_can_rx(s, 0x651, cp, sizeof(cp));
+            /* VBAPProxy (5624 0xb9970), MSG_NET2AP_HMI_SC_STATE. */
+            uint8_t state[] = { 1, s->safe_code_locked };
+            vip_queue_ipcl(s, 6, 0x0c, state, sizeof(state));
         }
         vip_notify_host(s, "OK SAFECODE\n");
     } else if (sscanf(line, "DELIVERY %d", &a) == 1) {
@@ -2811,7 +2812,7 @@ static void vip_process_cmd(Rcd330VipState *s, const char *line)
             int plen = 0;
             if (vip_parse_hex_frame_bytes(line + 4 + consumed, pl,
                                           (int)sizeof(pl), &plen)) {
-                vip_inject_raw_ipcl(s, (uint8_t)grp, (uint8_t)sub,
+                vip_queue_ipcl(s, (uint8_t)grp, (uint8_t)sub,
                                     pl, (uint16_t)plen);
                 vip_notify_host(s, "OK RAW\n");
             } else {

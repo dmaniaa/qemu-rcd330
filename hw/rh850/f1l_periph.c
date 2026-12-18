@@ -1382,8 +1382,8 @@ static void f1l_periph_reset_hold(Object *obj, ResetType type)
 
     /* ADCA0, TAU, WDTA0, RLIN3 */
     memset(s->adca_regs, 0, sizeof(s->adca_regs));
-    /* Ch 0: nominal 12.6V battery reading ((0x08DA * 0x58F2) >> 12 = 12600 mV) */
-    s->adca_ch[0] = 0x08dau;
+    /* Ch 0: nominal 12.6V battery reading ((0x08DB * 0x58F2) >> 12 = 12602 mV) */
+    s->adca_ch[0] = 0x08dbu;
     /* Ch 1..3: NTC thermistors at +25 C ((0x060D * 0xCE4) >> 12 = 1248 mV) */
     s->adca_ch[1] = 0x060du;
     s->adca_ch[2] = 0x060du;
